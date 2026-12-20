@@ -1,4 +1,7 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import org.gradle.api.file.FileCollection
+import org.gradle.api.tasks.Classpath
+import org.gradle.process.CommandLineArgumentProvider
 
 plugins {
   alias(libs.plugins.android.application)
@@ -6,6 +9,28 @@ plugins {
   alias(libs.plugins.google.devtools.ksp)
   alias(libs.plugins.secrets)
   alias(libs.plugins.google.services)
+}
+
+val localRobolectricSdkDir =
+  file("/home/appuser/.m2/repository/org/robolectric/android-all-instrumented/16-robolectric-13921718-i7")
+
+val robolectricSdk by configurations.creating {
+  isCanBeConsumed = false
+  isCanBeResolved = true
+  isTransitive = false
+}
+
+private class RobolectricSdkArgumentProvider(
+  @get:Classpath
+  val sdkFiles: FileCollection
+) : CommandLineArgumentProvider {
+  override fun asArguments(): Iterable<String> {
+    val jarFile = sdkFiles.files.firstOrNull { it.name.endsWith(".jar") } ?: return emptyList()
+    return listOf(
+      "-Drobolectric.offline=true",
+      "-Drobolectric.dependency.dir=${jarFile.parentFile.absolutePath}"
+    )
+  }
 }
 
 android {
@@ -79,12 +104,12 @@ android {
     unitTests {
       isIncludeAndroidResources = true
       all {
-        val localRoboDir =
-          file("/home/appuser/.m2/repository/org/robolectric/android-all-instrumented/16-robolectric-13921718-i7")
-        if (localRoboDir.exists()) {
-          it.systemProperty("robolectric.offline", "true")
-          it.systemProperty("robolectric.dependency.dir", localRoboDir.absolutePath)
+        val sdkFiles: FileCollection = if (localRobolectricSdkDir.exists()) {
+          files(localRobolectricSdkDir.resolve("android-all-instrumented-16-robolectric-13921718-i7.jar"))
+        } else {
+          robolectricSdk
         }
+        it.jvmArgumentProviders.add(RobolectricSdkArgumentProvider(sdkFiles))
       }
     }
   }
@@ -142,6 +167,9 @@ dependencies {
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   implementation(libs.mlkit.text.recognition)
+  if (!localRobolectricSdkDir.exists()) {
+    robolectricSdk("org.robolectric:android-all-instrumented:16-robolectric-13921718-i7")
+  }
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)
