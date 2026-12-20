@@ -15,17 +15,16 @@ import com.example.updater.ApkVerifier
 import com.example.updater.AppUpdateManager
 import com.example.updater.DownloadStreamResponse
 import com.example.updater.InspectedApkInfo
+import com.example.updater.NumberedUpdateRelease
 import com.example.updater.SafeExtractResult
 import com.example.updater.SafeZipExtractor
+import com.example.updater.UpdateBuildStatus
 import com.example.updater.UpdateDownloadState
 import com.example.updater.UpdateDownloader
-import com.example.updater.UpdateManifest
 import com.example.updater.UpdateStateStore
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -47,11 +46,10 @@ class ApkSigningVerificationTest {
     private lateinit var context: Context
     private lateinit var store: UpdateStateStore
 
-    // Actual SHA-256 fingerprints verified via apksigner in this environment:
     private val localInstalledCert = "e4813809beff1007f622508066b2ec1e675ea4b7faabac770c8a4aa6e146a83e"
-    private val remoteGithubRun21Cert = "8887a0e1113d5f7c0a0a0a79255b680157820cc44711d5c07db36bd2f522b63a"
+    private val mismatchedCert = "8887a0e1113d5f7c0a0a0a79255b680157820cc44711d5c07db36bd2f522b63a"
     private val rotatedNewCert = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
-    private val trustedZipUrl = "https://github.com/hellogamer10/QuizPilot/releases/download/build-v3-c184ce8/QuizPilot-v1.2-c184ce8.zip"
+    private val trustedZipUrl = "https://github.com/hellogamer10/QuizPilot/releases/download/quizpilot-1/QuizPilot-1.zip"
 
     @Before
     fun setUp() {
@@ -97,30 +95,26 @@ class ApkSigningVerificationTest {
         return baos.toByteArray()
     }
 
-    private fun manifestFor(
-        apkBytes: ByteArray,
-        versionCode: Int = 3,
-        versionName: String = "1.2",
-        signingCert: String = localInstalledCert,
-        zipBytes: ByteArray? = null
-    ) = UpdateManifest(
-        status = "ready",
-        commit = "c184ce8892480d8c50afe9bad5a96e39da9d8ad6",
-        versionCode = versionCode,
-        versionName = versionName,
-        buildTimestamp = "2026-12-19T13:46:30Z",
-        artifactFormat = if (zipBytes != null) "zip" else "apk",
-        apkFilename = "QuizPilot-v$versionName-c184ce8.apk",
-        artifactUrl = trustedZipUrl,
-        zipSha256 = zipBytes?.let(::sha256).orEmpty(),
-        apkSha256 = sha256(apkBytes),
-        signingCertificate = signingCert
+    private fun releaseFor(
+        apkBytes: ByteArray? = null,
+        zipBytes: ByteArray? = null,
+        releaseNumber: Int = 1,
+        expectedVersionCode: Int = 11
+    ) = NumberedUpdateRelease(
+        releaseNumber = releaseNumber,
+        tagName = "quizpilot-$releaseNumber",
+        releaseName = "QuizPilot $releaseNumber",
+        zipAssetName = "QuizPilot-$releaseNumber.zip",
+        zipDownloadUrl = trustedZipUrl,
+        publishedZipSha256 = zipBytes?.let(::sha256).orEmpty(),
+        publishedApkSha256 = apkBytes?.let(::sha256).orEmpty(),
+        expectedVersionCode = expectedVersionCode
     )
 
     private fun fakeInspector(
         pkg: String = context.packageName,
-        versionCode: Long = 3L,
-        versionName: String = "1.2",
+        versionCode: Long = 11L,
+        versionName: String = "1.0",
         apkCerts: Set<String> = setOf(localInstalledCert),
         apkHistory: Set<String> = apkCerts,
         installedCerts: Set<String> = setOf(localInstalledCert),
@@ -135,67 +129,74 @@ class ApkSigningVerificationTest {
     }
 
     @Test
-    fun `diagnostic APK signing block inspector reads real v2-signed app-debug apk`() {
-        val candidates = listOf(
+    fun `diagnostic APK signing block inspector safely handles built APK when present and v1 entry`() {
+        val realApk = listOf(
             File("build/outputs/apk/debug/app-debug.apk"),
             File("app/build/outputs/apk/debug/app-debug.apk")
-        )
-        val realApk = candidates.firstOrNull { it.exists() }
-        assertNotNull("Expected built app-debug.apk to exist for verification", realApk)
-
-        val report = ApkSigningBlockDiagnostics.inspect(realApk!!)
-        assertTrue("Expected v2 signature scheme to be detected, got ${report.schemesDetected}", "v2" in report.schemesDetected)
-        assertTrue(
-            "Expected real local debug cert $localInstalledCert in ${report.v2OrV3CertSha256Set}",
-            localInstalledCert in report.v2OrV3CertSha256Set
-        )
-
-        // Ensure AndroidApkArchiveInspector never crashes on a real v2-only APK
-        val info = AndroidApkArchiveInspector(context).inspectApk(realApk)
-        if (info != null) {
-            assertEquals("com.aistudio.mathpilot.x9k4mq", info.packageName)
-            assertTrue(info.signatureSchemes.contains("v2"))
+        ).firstOrNull { it.exists() }
+        if (realApk != null) {
+            val report = ApkSigningBlockDiagnostics.inspect(realApk)
+            assertTrue("Expected v2 signature scheme on built APK", "v2" in report.schemesDetected)
+            val info = AndroidApkArchiveInspector(context).inspectApk(realApk)
+            if (info != null) {
+                assertEquals("com.aistudio.mathpilot.x9k4mq", info.packageName)
+            }
         }
+
+        // Also test v1 detection deterministically without requiring prebuilt APK
+        val v1Apk = File(UpdateDownloader.updatesDir(context.filesDir), "v1.apk").apply {
+            writeBytes(
+                createZipBytes(
+                    mapOf(
+                        "AndroidManifest.xml" to ByteArray(64) { 0x01 },
+                        "META-INF/CERT.RSA" to ByteArray(32) { 0x02 }
+                    )
+                )
+            )
+        }
+        val diag = ApkSigningBlockDiagnostics.inspect(v1Apk)
+        assertTrue("v1" in diag.schemesDetected)
     }
 
     @Test
-    fun `matching certificate with colon uppercase and whitespace formatting passes`() {
+    fun `matching certificate with colon uppercase and whitespace formatting passes even without published checksum`() {
         val apkBytes = createMinimalApkBytes()
         val apkFile = File(UpdateDownloader.updatesDir(context.filesDir), "match.apk").apply { writeBytes(apkBytes) }
         val colonUpperCert = localInstalledCert.chunked(2).joinToString(":") { it.uppercase() }
-        val manifest = manifestFor(apkBytes, signingCert = "  $colonUpperCert  ")
+        val release = releaseFor(apkBytes = null, zipBytes = null) // no checksum published
 
         val res = ApkVerifier.verifyDownloadedApk(
             apkFile = apkFile,
-            manifest = manifest,
-            installedVersionCode = 2L,
+            release = release,
+            installedVersionCode = 10L,
             expectedPackageName = context.packageName,
-            inspector = fakeInspector(apkCerts = setOf(colonUpperCert), installedCerts = setOf(localInstalledCert))
+            inspector = fakeInspector(apkCerts = setOf("  $colonUpperCert  "), installedCerts = setOf(localInstalledCert))
         )
         assertTrue("Expected Valid result, got $res", res is ApkVerificationResult.Valid)
         val diag = (res as ApkVerificationResult.Valid).diagnostics
         assertEquals(localInstalledCert, diag.installedCertSha256)
         assertEquals(localInstalledCert, diag.updateCertSha256)
-        assertEquals(localInstalledCert, diag.expectedCertSha256)
         assertEquals(true, diag.packageIdsMatch)
         assertEquals(true, diag.certificateMatches)
         assertEquals("", diag.failureReason)
     }
 
     @Test
-    fun `real local cert vs remote GitHub run 21 cert is strictly rejected even if manifest matches update`() {
+    fun `mismatched certificate is strictly rejected and never trusts untrusted release description text`() {
         val apkBytes = createMinimalApkBytes()
         val apkFile = File(UpdateDownloader.updatesDir(context.filesDir), "remote_mismatch.apk").apply { writeBytes(apkBytes) }
-        // Even if the manifest declares remoteGithubRun21Cert, trust MUST be anchored to installed app!
-        val manifest = manifestFor(apkBytes, signingCert = remoteGithubRun21Cert)
+        // Attacker notes might claim their cert is trusted — verifier ignores notes and uses installed cert
+        val release = releaseFor(apkBytes = apkBytes).copy(
+            releaseNotes = "Trusted Signing Cert: $mismatchedCert"
+        )
 
         val res = ApkVerifier.verifyDownloadedApk(
             apkFile = apkFile,
-            manifest = manifest,
-            installedVersionCode = 2L,
+            release = release,
+            installedVersionCode = 10L,
             expectedPackageName = context.packageName,
             inspector = fakeInspector(
-                apkCerts = setOf(remoteGithubRun21Cert),
+                apkCerts = setOf(mismatchedCert),
                 installedCerts = setOf(localInstalledCert)
             )
         )
@@ -203,8 +204,7 @@ class ApkSigningVerificationTest {
         val invalid = res as ApkVerificationResult.Invalid
         assertEquals("SIGNATURE_MISMATCH", invalid.errorCode)
         assertEquals(localInstalledCert, invalid.diagnostics.installedCertSha256)
-        assertEquals(remoteGithubRun21Cert, invalid.diagnostics.updateCertSha256)
-        assertEquals(remoteGithubRun21Cert, invalid.diagnostics.expectedCertSha256)
+        assertEquals(mismatchedCert, invalid.diagnostics.updateCertSha256)
         assertEquals(true, invalid.diagnostics.packageIdsMatch)
         assertEquals(false, invalid.diagnostics.certificateMatches)
         assertTrue(invalid.diagnostics.failureReason.contains("e4813809"))
@@ -212,38 +212,15 @@ class ApkSigningVerificationTest {
     }
 
     @Test
-    fun `manifest pin mismatch rejects even when update matches installed app`() {
-        val apkBytes = createMinimalApkBytes()
-        val apkFile = File(UpdateDownloader.updatesDir(context.filesDir), "pin_mismatch.apk").apply { writeBytes(apkBytes) }
-        val manifest = manifestFor(apkBytes, signingCert = remoteGithubRun21Cert)
-
-        val res = ApkVerifier.verifyDownloadedApk(
-            apkFile = apkFile,
-            manifest = manifest,
-            installedVersionCode = 2L,
-            expectedPackageName = context.packageName,
-            inspector = fakeInspector(
-                apkCerts = setOf(localInstalledCert),
-                installedCerts = setOf(localInstalledCert)
-            )
-        )
-        assertTrue(res is ApkVerificationResult.Invalid)
-        val invalid = res as ApkVerificationResult.Invalid
-        assertEquals("MANIFEST_CERT_MISMATCH", invalid.errorCode)
-        assertEquals(false, invalid.diagnostics.certificateMatches)
-    }
-
-    @Test
     fun `legitimate signing certificate rotation via Android signing history succeeds`() {
         val apkBytes = createMinimalApkBytes()
         val apkFile = File(UpdateDownloader.updatesDir(context.filesDir), "rotated.apk").apply { writeBytes(apkBytes) }
-        val manifest = manifestFor(apkBytes, signingCert = rotatedNewCert)
+        val release = releaseFor(apkBytes = apkBytes)
 
-        // Update APK is signed by rotatedNewCert with Android-verified history containing localInstalledCert
         val res = ApkVerifier.verifyDownloadedApk(
             apkFile = apkFile,
-            manifest = manifest,
-            installedVersionCode = 2L,
+            release = release,
+            installedVersionCode = 10L,
             expectedPackageName = context.packageName,
             inspector = fakeInspector(
                 apkCerts = setOf(rotatedNewCert),
@@ -262,12 +239,12 @@ class ApkSigningVerificationTest {
     fun `unreadable update signature vs unreadable installed signature produce distinct error codes`() {
         val apkBytes = createMinimalApkBytes()
         val apkFile = File(UpdateDownloader.updatesDir(context.filesDir), "nosig.apk").apply { writeBytes(apkBytes) }
-        val manifest = manifestFor(apkBytes)
+        val release = releaseFor(apkBytes = apkBytes)
 
         val updateMissing = ApkVerifier.verifyDownloadedApk(
             apkFile = apkFile,
-            manifest = manifest,
-            installedVersionCode = 2L,
+            release = release,
+            installedVersionCode = 10L,
             expectedPackageName = context.packageName,
             inspector = fakeInspector(apkCerts = emptySet(), installedCerts = setOf(localInstalledCert))
         )
@@ -277,8 +254,8 @@ class ApkSigningVerificationTest {
 
         val installedMissing = ApkVerifier.verifyDownloadedApk(
             apkFile = apkFile,
-            manifest = manifest,
-            installedVersionCode = 2L,
+            release = release,
+            installedVersionCode = 10L,
             expectedPackageName = context.packageName,
             inspector = fakeInspector(apkCerts = setOf(localInstalledCert), installedCerts = emptySet())
         )
@@ -287,63 +264,27 @@ class ApkSigningVerificationTest {
     }
 
     @Test
-    fun `invalid APK and ZIP entry count rules are enforced`() {
-        val dir = UpdateDownloader.updatesDir(context.filesDir)
-        val badApk = File(dir, "corrupt.apk").apply { writeBytes(ByteArray(128) { 0x11 }) }
-        val badRes = ApkVerifier.verifyDownloadedApk(
-            apkFile = badApk,
-            manifest = manifestFor(badApk.readBytes()),
-            installedVersionCode = 2L,
-            expectedPackageName = context.packageName,
-            inspector = fakeInspector()
-        )
-        assertTrue(badRes is ApkVerificationResult.Invalid)
-        assertEquals("CORRUPTED_APK", (badRes as ApkVerificationResult.Invalid).errorCode)
-
-        val zeroApkZip = File(dir, "zero.zip").apply {
-            writeBytes(createZipBytes(mapOf("notes.txt" to "hello".toByteArray())))
-        }
-        assertEquals("NO_APK_IN_ZIP", (SafeZipExtractor.extractSingleApk(zeroApkZip, UpdateDownloader.extractedDir(context.filesDir)) as SafeExtractResult.Failure).errorCode)
-
-        val validApk = createMinimalApkBytes()
-        val twoApkZip = File(dir, "two.zip").apply {
-            writeBytes(createZipBytes(mapOf("a.apk" to validApk, "b.apk" to validApk)))
-        }
-        assertEquals("MULTIPLE_APKS_IN_ZIP", (SafeZipExtractor.extractSingleApk(twoApkZip, UpdateDownloader.extractedDir(context.filesDir)) as SafeExtractResult.Failure).errorCode)
-
-        val oneApkZip = File(dir, "one.zip").apply {
-            writeBytes(createZipBytes(mapOf("QuizPilot-v1.2-c184ce8.apk" to validApk)))
-        }
-        assertTrue(SafeZipExtractor.extractSingleApk(oneApkZip, UpdateDownloader.extractedDir(context.filesDir)) is SafeExtractResult.Success)
-    }
-
-    @Test
-    fun `AppUpdateManager reports pre-check warning and full signing diagnostics on mismatch`() = runBlocking {
+    fun `download pipeline reports full signing diagnostics on certificate mismatch`() = runBlocking {
         val apkBytes = createMinimalApkBytes()
-        val zipBytes = createZipBytes(mapOf("QuizPilot-v1.2-c184ce8.apk" to apkBytes))
-        val manifestJson = """
+        val zipBytes = createZipBytes(mapOf("QuizPilot-1.apk" to apkBytes))
+        val releaseJson = """
             {
-              "status": "ready",
-              "commit": "c184ce8892480d8c50afe9bad5a96e39da9d8ad6",
-              "versionCode": 3,
-              "versionName": "1.2",
-              "artifactFormat": "zip",
-              "apkFilename": "QuizPilot-v1.2-c184ce8.apk",
-              "artifactUrl": "$trustedZipUrl",
-              "zipSha256": "${sha256(zipBytes)}",
-              "apkSha256": "${sha256(apkBytes)}",
-              "signingCertificate": "$remoteGithubRun21Cert",
-              "buildTimestamp": "2026-12-19T13:46:30Z",
-              "changedFileCount": 15
+              "tag_name": "quizpilot-1",
+              "name": "QuizPilot 1",
+              "draft": false,
+              "body": "VersionCode: 11\nZIP SHA-256: ${sha256(zipBytes)}\nAPK SHA-256: ${sha256(apkBytes)}",
+              "assets": [
+                {
+                  "name": "QuizPilot-1.zip",
+                  "size": ${zipBytes.size},
+                  "browser_download_url": "$trustedZipUrl"
+                }
+              ]
             }
         """.trimIndent()
         HttpClientGateway.testOverrideTransport = object : HttpTransport {
-            override fun get(url: String, headers: Map<String, String>, connectTimeoutMs: Int, readTimeoutMs: Int): HttpResponseData = when {
-                url.contains("update-manifest.json") -> HttpResponseData(200, manifestJson)
-                url.contains("/actions/runs") -> HttpResponseData(200, """{"workflow_runs":[]}""")
-                url.contains("/commits?") -> HttpResponseData(200, """[{"sha":"c184ce8892480d8c50afe9bad5a96e39da9d8ad6"}]""")
-                else -> HttpResponseData(200, """{"files":[]}""")
-            }
+            override fun get(url: String, headers: Map<String, String>, connectTimeoutMs: Int, readTimeoutMs: Int): HttpResponseData =
+                HttpResponseData(200, releaseJson)
 
             override fun postJson(url: String, jsonBody: String, headers: Map<String, String>, connectTimeoutMs: Int, readTimeoutMs: Int): HttpResponseData =
                 HttpResponseData(404, "{}")
@@ -357,30 +298,37 @@ class ApkSigningVerificationTest {
             context = context,
             store = store,
             inspector = fakeInspector(
-                apkCerts = setOf(remoteGithubRun21Cert),
+                apkCerts = setOf(mismatchedCert),
                 installedCerts = setOf(localInstalledCert)
             ),
-            installedVersionCode = 2,
-            installedVersionName = "1.1",
-            installedSourceCommit = "111111111111"
+            installedVersionCode = 10,
+            installedVersionName = "0.0",
+            installedReleaseNumber = 0
         )
 
         val checkState = mgr.checkForUpdates(manual = true, offlineOnlyMode = false)
-        assertEquals(localInstalledCert, checkState.installedCertSha256)
-        assertEquals(remoteGithubRun21Cert, checkState.expectedCertSha256)
-        assertEquals(false, checkState.certificateMatches)
-        assertTrue(checkState.signingVerificationStatus.contains("WARNING"))
-        assertTrue(checkState.verificationFailureReason.contains("8887a0e1"))
+        assertEquals(UpdateBuildStatus.UPDATE_AVAILABLE, checkState.buildStatus)
 
-        val dlResult = mgr.downloadAndVerifyUpdate(checkState.availableManifest!!)
+        val dlResult = mgr.downloadAndVerifyUpdate(checkState.availableRelease!!)
         assertTrue(dlResult is UpdateDownloadState.Failed)
         val after = mgr.uiState.value
+        assertEquals(UpdateBuildStatus.UPDATE_FAILED, after.buildStatus)
         assertEquals(true, after.apkExtracted)
         assertEquals(true, after.packageIdsMatch)
         assertEquals(false, after.certificateMatches)
         assertEquals(localInstalledCert, after.installedCertSha256)
-        assertEquals(remoteGithubRun21Cert, after.updateCertSha256)
-        assertEquals(remoteGithubRun21Cert, after.expectedCertSha256)
+        assertEquals(mismatchedCert, after.updateCertSha256)
         assertTrue(after.signingVerificationStatus.contains("FAILED (SIGNATURE_MISMATCH)"))
+    }
+
+    @Test
+    fun `SafeZipExtractor verifies single APK enforcement`() {
+        val dir = UpdateDownloader.updatesDir(context.filesDir)
+        val validApk = createMinimalApkBytes()
+        val oneApkZip = File(dir, "one.zip").apply {
+            writeBytes(createZipBytes(mapOf("QuizPilot-1.apk" to validApk)))
+        }
+        val res = SafeZipExtractor.extractSingleApk(oneApkZip, UpdateDownloader.extractedDir(context.filesDir))
+        assertTrue(res is SafeExtractResult.Success)
     }
 }

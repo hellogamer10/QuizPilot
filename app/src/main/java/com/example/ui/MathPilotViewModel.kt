@@ -506,9 +506,9 @@ class MathPilotViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun downloadAvailableUpdate() {
-        val manifest = updateManager.uiState.value.availableManifest ?: return
+        val release = updateManager.uiState.value.availableRelease ?: return
         viewModelScope.launch {
-            updateManager.downloadAndVerifyUpdate(manifest)
+            updateManager.downloadAndVerifyUpdate(release)
         }
     }
 
@@ -524,8 +524,8 @@ class MathPilotViewModel(application: Application) : AndroidViewModel(applicatio
         return updateManager.launchSystemInstaller(apkPath)
     }
 
-    fun refreshUpdateInstallPermission() {
-        updateManager.refreshInstallPermissionState()
+    fun onAppResumed() {
+        updateManager.onHostResumed()
     }
 
     fun getInstallPermissionIntent() = updateManager.createInstallPermissionIntent()

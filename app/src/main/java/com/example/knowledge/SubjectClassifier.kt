@@ -97,7 +97,7 @@ internal object SubjectClassifier {
         SignalRule(SubjectCategory.CURRENT_AFFAIRS, Regex("""\b(current|latest|2025|2026|nobel prize|olympics|summit|recent|incumbent)\b"""), 26),
 
         // Mathematics (strong mathematical symbols, algebra, calculus, geometry, arithmetic)
-        SignalRule(SubjectCategory.MATHEMATICS, Regex("""(?:[+\-*/^=√∛∜∫<>≤≥]|d/d[a-z]|lim\s*\()"""), 28),
+        SignalRule(SubjectCategory.MATHEMATICS, Regex("""(?:[+\-−*/^=√∛∜∫<>≤≥×÷]|d/d[a-z]|lim\s*\()"""), 28),
         SignalRule(SubjectCategory.MATHEMATICS, Regex("""\b(solve|simplify|factori[sz]e|factor|expand|rationali[sz]e|derivative|integral|differentiate|integrate|determinant|matrix|eigenvalue|quadratic|polynomial|logarithm|hypotenuse|triangle|circle|cylinder|sphere|cone|perimeter|circumference|gcd|lcm|prime|factorial|sin|cos|tan|mean|median|variance|standard deviation|arithmetic|times|plus|minus|divided by|multiplied by)\b"""), 24)
     )
 
@@ -186,7 +186,7 @@ internal object SubjectClassifier {
         if (Regex("""^(?:explain|describe|why does|how does|discuss|compare)\b""").containsMatchIn(stemLower)) {
             return if (stemLower.length > 90) QuestionType.LONG_ANSWER else QuestionType.SHORT_ANSWER
         }
-        if (Regex("""[+\-*/^=√∛∫]|(?:\b(?:sin|cos|tan|log|ln|det|lim|d/dx|gcd|lcm|mean|median|area|volume|perimeter|solve|calculate|compute|evaluate|average speed|convert)\b)""").containsMatchIn(stemLower)) {
+        if (Regex("""[+\-−*/^=√∛∫×÷]|(?:\b(?:sin|cos|tan|log|ln|det|lim|d/dx|gcd|lcm|mean|median|area|volume|perimeter|solve|calculate|compute|evaluate|average speed|convert)\b)""").containsMatchIn(stemLower)) {
             return QuestionType.NUMERICAL
         }
         return QuestionType.DIRECT_FACTUAL

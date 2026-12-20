@@ -25,39 +25,44 @@ data class PostUpdateOutcome(
 /**
  * Verifies post-update app integrity on next launch and conditionally cleans up ONLY
  * updater-owned temporary files (downloaded ZIP archives, extracted APKs, `.part`/`.tmp` files,
- * and expired diagnostic reports) inside `filesDir/updates/` after verification passes.
- * If verification fails, diagnostic reports and temp updater files are preserved and cleanup is skipped.
+ * temp extraction folders, and expired diagnostic reports) inside `filesDir/updates/` ONLY after
+ * confirming the new QuizPilot release launched and health checks passed.
+ *
+ * If verification fails, diagnostic reports and updater temporary files are preserved and cleanup
+ * is skipped. Never touches API keys, user settings, history databases, or user files.
  */
 object PostUpdateVerifier {
 
     fun verifyAndCleanupIfHealthy(
         filesDir: File,
         store: UpdateStateStore,
+        installedReleaseNumber: Int,
         installedVersionCode: Int,
-        installedSourceCommit: String,
         healthChecks: PostUpdateHealthChecks,
         nowMillis: Long = System.currentTimeMillis()
     ): PostUpdateOutcome {
-        val pendingVersion = store.pendingTargetVersionCode
-        val pendingCommit = store.pendingTargetCommit
+        val pendingRelease = store.pendingTargetReleaseNumber
+        val pendingVersionCode = store.pendingTargetVersionCode
         val previousVerifiedVersion = store.lastVerifiedVersionCode
+        val previousVerifiedRelease = store.lastVerifiedReleaseNumber
 
-        val isPendingInstall = pendingVersion > 0
-        val isVersionChanged = previousVerifiedVersion > 0 && installedVersionCode != previousVerifiedVersion
+        val isPendingInstall = pendingRelease >= 0 || pendingVersionCode > 0
+        val isVersionChanged = (previousVerifiedVersion > 0 && installedVersionCode != previousVerifiedVersion) ||
+            (previousVerifiedRelease >= 0 && installedReleaseNumber != previousVerifiedRelease)
 
-        // Baseline initial launch before any update was tracked
-        if (!isPendingInstall && previousVerifiedVersion <= 0) {
+        // Initial launch before any update was tracked
+        if (!isPendingInstall && previousVerifiedVersion <= 0 && previousVerifiedRelease < 0) {
+            store.lastVerifiedReleaseNumber = installedReleaseNumber
             store.lastVerifiedVersionCode = installedVersionCode
-            store.lastVerifiedCommit = installedSourceCommit
             return PostUpdateOutcome(
                 status = PostUpdateVerificationStatus.NONE,
-                message = "Baseline recorded for vCode $installedVersionCode",
+                message = "Running ${UpdateConfig.displayNameForRelease(installedReleaseNumber)} (vCode $installedVersionCode).",
                 cleanupSummary = "",
                 ranCleanup = false
             )
         }
 
-        // No new update pending and version unchanged: keep existing status
+        // Normal relaunch without an update
         if (!isPendingInstall && !isVersionChanged) {
             return PostUpdateOutcome(
                 status = store.postUpdateStatus,
@@ -68,16 +73,15 @@ object PostUpdateVerifier {
         }
 
         val failures = mutableListOf<String>()
-        if (isPendingInstall && installedVersionCode < pendingVersion) {
-            failures.add("Installed versionCode ($installedVersionCode) is older than expected ($pendingVersion).")
+        if (pendingRelease >= 0 && installedReleaseNumber < pendingRelease) {
+            failures.add(
+                "Installed release (${UpdateConfig.displayNameForRelease(installedReleaseNumber)}) is older than expected (${UpdateConfig.displayNameForRelease(pendingRelease)})."
+            )
         }
-        if (isPendingInstall &&
-            pendingCommit.isNotBlank() &&
-            installedSourceCommit.isNotBlank() &&
-            installedSourceCommit != "local-dev" &&
-            !AppUpdateManager.commitsMatch(installedSourceCommit, pendingCommit)
-        ) {
-            failures.add("Installed source commit (${installedSourceCommit.take(12)}) does not match expected (${pendingCommit.take(12)}).")
+        if (pendingVersionCode > 0 && installedVersionCode < pendingVersionCode) {
+            failures.add(
+                "Installed versionCode ($installedVersionCode) is older than expected ($pendingVersionCode)."
+            )
         }
         if (!healthChecks.databaseAccessible) {
             failures.add("Database accessibility check failed.")
@@ -86,15 +90,15 @@ object PostUpdateVerifier {
             failures.add("API settings / Keystore accessibility check failed.")
         }
         if (!healthChecks.coreUiAndOverlayInitialized) {
-            failures.add("Core UI / overlay initialization check failed.")
+            failures.add("Core UI initialization check failed.")
         }
 
         if (failures.isNotEmpty()) {
             val detail = failures.joinToString(" ")
-            writeFailureDiagnostic(filesDir, installedVersionCode, installedSourceCommit, detail, nowMillis)
+            writeFailureDiagnostic(filesDir, installedReleaseNumber, installedVersionCode, detail, nowMillis)
             store.postUpdateStatus = PostUpdateVerificationStatus.FAILED
             store.postUpdateMessage = detail
-            store.lastCleanupSummary = "Cleanup skipped — diagnostic files preserved."
+            store.lastCleanupSummary = "Cleanup skipped — diagnostic files and temporary update files preserved."
             store.clearPendingInstallTarget()
             return PostUpdateOutcome(
                 status = PostUpdateVerificationStatus.FAILED,
@@ -104,11 +108,11 @@ object PostUpdateVerifier {
             )
         }
 
-        // All checks passed -> safe to clean updater-owned temporary files ONLY
+        // Confirmed new version launched cleanly -> clean up updater-owned temp files ONLY
         val cleanupResult = cleanUpdaterTempFiles(filesDir, nowMillis)
-        val okMsg = "Verified vCode $installedVersionCode (${installedSourceCommit.take(12)}): DB, API settings, and overlay OK."
+        val okMsg = "Verified ${UpdateConfig.displayNameForRelease(installedReleaseNumber)} (vCode $installedVersionCode): database, API settings, and UI intact."
+        store.lastVerifiedReleaseNumber = installedReleaseNumber
         store.lastVerifiedVersionCode = installedVersionCode
-        store.lastVerifiedCommit = installedSourceCommit
         store.postUpdateStatus = PostUpdateVerificationStatus.PASSED
         store.postUpdateMessage = okMsg
         store.lastCleanupSummary = cleanupResult
@@ -148,7 +152,9 @@ object PostUpdateVerifier {
                         if (entry.delete()) deletedCount++
                     }
                 }
-                runCatching { child.deleteRecursively() }
+                if (runCatching { child.deleteRecursively() }.getOrDefault(false)) {
+                    deletedCount++
+                }
             }
         }
 
@@ -162,7 +168,7 @@ object PostUpdateVerifier {
         }
 
         return if (deletedCount > 0) {
-            "Removed $deletedCount temporary updater file${if (deletedCount == 1) "" else "s"}."
+            "Removed $deletedCount temporary updater item${if (deletedCount == 1) "" else "s"}."
         } else {
             "Temporary updater directory already clean."
         }
@@ -170,8 +176,8 @@ object PostUpdateVerifier {
 
     private fun writeFailureDiagnostic(
         filesDir: File,
+        releaseNumber: Int,
         versionCode: Int,
-        commit: String,
         detail: String,
         nowMillis: Long
     ) {
@@ -185,8 +191,8 @@ object PostUpdateVerifier {
                 buildString {
                     appendLine("QuizPilot Post-Update Verification Failure")
                     appendLine("TimestampMillis: $nowMillis")
+                    appendLine("InstalledRelease: ${UpdateConfig.displayNameForRelease(releaseNumber)}")
                     appendLine("InstalledVersionCode: $versionCode")
-                    appendLine("InstalledCommit: $commit")
                     appendLine("Details: $detail")
                 },
                 Charsets.UTF_8

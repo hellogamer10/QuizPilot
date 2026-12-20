@@ -15,22 +15,35 @@ object MathOcrValidator {
         val flaggedTokens: List<String> = emptyList()
     )
 
+    data class ExpressionValidationResult(
+        val isValid: Boolean,
+        val errorMessage: String? = null,
+        val warningMessage: String? = null
+    )
+
     private val SUSPICIOUS_FRACTION_REGEX = Regex("""(?:\(\()?(\d{2,})\s*\)*\s*/\s*\(*(\d{2,})(?:\)\))?""")
     private val MISSING_OPERATOR_PAIR_REGEX = Regex("""^\s*(\d+)\s+(\d+)\s*$""")
     private val EXPLICIT_BINARY_OP_REGEX = Regex("""\d\s*[+\-−×÷*/^]\s*\d""")
-    private val DOUBLE_OPERATOR_REGEX = Regex("""[+×÷*/]{2,}""")
+    private val DOUBLE_OPERATOR_REGEX = Regex("""[+×÷*/]{2,}|\d\s*[+×÷*/]\s*[+×÷*/=]\s*\d""")
+    private val TRAILING_OPERATOR_REGEX = Regex("""^\s*.*\d\s*[+×÷*/−]\s*$""")
+    private val LEADING_BINARY_OP_REGEX = Regex("""^\s*[×÷*/^=]\s*\d.*$""")
+    private val AMBIGUOUS_COLON_MATH_REGEX = Regex("""\d+\s*:\s*\d+(?:\s*=\s*\d+)?""")
     private val LETTER_DIGIT_CONFUSION_REGEX = Regex("""(?<=\d)[OlIS](?=\d|[+\-−×÷*/=])|(?<=[+\-−×÷*/=])[OlIS](?=\d)""")
     private val STRANGE_DECIMAL_REGEX = Regex("""\d+\.\d+\.\d+""")
 
     fun evaluate(
         rawLines: List<String>,
         mergedOrSyntheticLines: List<String>,
-        lineConfidences: Map<String, Float>
+        lineConfidences: Map<String, Float>,
+        operatorAmbiguityWarnings: List<String> = emptyList()
     ): ValidationReport {
         val confValues = lineConfidences.values.filter { it in 0f..1f }
         val avgConf = if (confValues.isNotEmpty()) confValues.average().toFloat() else 0.72f
         val flagged = mutableListOf<String>()
-        var warning: String? = null
+        var warning: String? = operatorAmbiguityWarnings.firstOrNull()
+        if (operatorAmbiguityWarnings.isNotEmpty()) {
+            flagged += operatorAmbiguityWarnings
+        }
 
         val allLines = (rawLines + mergedOrSyntheticLines).distinct()
 
@@ -46,13 +59,13 @@ object MathOcrValidator {
                 val rawContainsSlash = rawLines.any { it.contains("$num/$den") || it.contains("$num / $den") }
                 if (isSynthetic && !rawContainsSlash) {
                     flagged += line
-                    warning = "Suspicious fraction \"$num/$den\" detected without a clear bar — please confirm."
+                    warning = warning ?: "Suspicious fraction \"$num/$den\" detected without a clear bar — please confirm."
                 } else if (rawHasSimpleOp && conf < 0.85f) {
                     flagged += line
-                    warning = "Ambiguous fraction \"$num/$den\" alongside operator expression — please confirm."
+                    warning = warning ?: "Ambiguous fraction \"$num/$den\" alongside operator expression — please confirm."
                 } else if ((num.length >= 3 || den.length >= 2) && conf < 0.78f) {
                     flagged += line
-                    warning = "Low-confidence fraction \"$num/$den\" — please verify digits."
+                    warning = warning ?: "Low-confidence fraction \"$num/$den\" — please verify digits."
                 }
             }
 
@@ -69,6 +82,11 @@ object MathOcrValidator {
             if (LETTER_DIGIT_CONFUSION_REGEX.containsMatchIn(line)) {
                 flagged += line
                 warning = warning ?: "Possible letter/digit confusion in \"$line\" — please confirm."
+            }
+
+            if (TRAILING_OPERATOR_REGEX.matches(line) || LEADING_BINARY_OP_REGEX.matches(line)) {
+                flagged += line
+                warning = warning ?: "Incomplete expression \"$line\" — please recapture or edit."
             }
         }
 
@@ -91,6 +109,80 @@ object MathOcrValidator {
             needsUserConfirmation = needsConfirm,
             warningMessage = warning,
             flaggedTokens = flagged.distinct()
+        )
+    }
+
+    /**
+     * Pre-solve structural validation for direct mathematical expressions so incomplete or
+     * ambiguous expressions fail with a helpful review message instead of silently producing
+     * a wrong result.
+     */
+    fun validateBeforeSolving(rawExpression: String): ExpressionValidationResult {
+        val trimmed = rawExpression.trim()
+        if (trimmed.isEmpty()) {
+            return ExpressionValidationResult(false, "No expression provided.")
+        }
+
+        // Check balanced parentheses
+        var depth = 0
+        for (ch in trimmed) {
+            when (ch) {
+                '(', '[', '{' -> depth++
+                ')', ']', '}' -> {
+                    depth--
+                    if (depth < 0) {
+                        return ExpressionValidationResult(
+                            isValid = false,
+                            errorMessage = "Unmatched closing bracket in \"$trimmed\". Please edit or recapture."
+                        )
+                    }
+                }
+            }
+        }
+        if (depth != 0) {
+            return ExpressionValidationResult(
+                isValid = false,
+                errorMessage = "Unclosed opening bracket in \"$trimmed\". Please edit or recapture."
+            )
+        }
+
+        if (DOUBLE_OPERATOR_REGEX.containsMatchIn(trimmed)) {
+            return ExpressionValidationResult(
+                isValid = false,
+                errorMessage = "Ambiguous repeated operator in \"$trimmed\". Please confirm expression."
+            )
+        }
+
+        // Strip trailing `= ?` or `=` when checking dangling operator
+        val withoutBlankEq = trimmed
+            .replace(Regex("""\s*=?\s*(?:\?+|_+)\s*$"""), "")
+            .trim()
+            .removeSuffix("=")
+            .trim()
+
+        if (TRAILING_OPERATOR_REGEX.matches(withoutBlankEq) || LEADING_BINARY_OP_REGEX.matches(withoutBlankEq)) {
+            return ExpressionValidationResult(
+                isValid = false,
+                errorMessage = "Incomplete mathematical expression \"$trimmed\". Please recapture or complete it."
+            )
+        }
+
+        if (STRANGE_DECIMAL_REGEX.containsMatchIn(withoutBlankEq)) {
+            return ExpressionValidationResult(
+                isValid = false,
+                errorMessage = "Malformed decimal number in \"$trimmed\". Please verify digits."
+            )
+        }
+
+        val pureNumericWarning = if (AMBIGUOUS_COLON_MATH_REGEX.containsMatchIn(withoutBlankEq) &&
+            !withoutBlankEq.contains("ratio", ignoreCase = true)
+        ) {
+            "Colon detected in \"$trimmed\" — verify whether this is a ratio or division ('÷')."
+        } else null
+
+        return ExpressionValidationResult(
+            isValid = true,
+            warningMessage = pureNumericWarning
         )
     }
 
@@ -129,7 +221,8 @@ object MathOcrValidator {
         val base = report.averageConfidence * 100f
         val penalty = report.flaggedTokens.size * 22f
         val operatorBonus = if (lines.any { EXPLICIT_BINARY_OP_REGEX.containsMatchIn(it) }) 8f else 0f
-        return base - penalty + operatorBonus
+        val divisionBonus = if (lines.any { it.contains('÷') }) 6f else 0f
+        return base - penalty + operatorBonus + divisionBonus
     }
 
     const val LOW_CONFIDENCE_THRESHOLD = 0.72f

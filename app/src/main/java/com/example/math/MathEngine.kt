@@ -170,10 +170,21 @@ object MathEngine {
         // 2. Geometry prompts & Trig identities
         GeometryAndTrigSolver.trySolve(trimmed, source, confidence, angleUnitDegrees)?.let { return it }
 
+        val preCheck = com.example.scanner.MathOcrValidator.validateBeforeSolving(trimmed)
+        if (!preCheck.isValid) {
+            return MathSolveResult.Failure(
+                rawInput = rawInput,
+                interpretedExpression = trimmed,
+                reason = preCheck.errorMessage ?: "Invalid or incomplete mathematical expression.",
+                needsManualReview = true,
+                originalRecognizedExpression = trimmed
+            )
+        }
+
         val normalized = try {
             MathNormalizer.normalize(trimmed, angleUnitDegrees = angleUnitDegrees)
         } catch (e: Exception) {
-            return MathSolveResult.Failure(rawInput, null, e.message ?: "Unable to normalize input.")
+            return MathSolveResult.Failure(rawInput, null, e.message ?: "Unable to normalize input.", originalRecognizedExpression = trimmed)
         }
 
         // 3. Symbolic Algebra, Radicals, Simultaneous Systems, Quadratics, Cubics, Inequalities, Logs
@@ -238,7 +249,8 @@ object MathEngine {
                 steps = finalSteps,
                 confidence = confidence,
                 source = source,
-                isEquation = false
+                isEquation = false,
+                originalRecognizedExpression = rawInput.trim()
             )
         }
 
@@ -266,7 +278,8 @@ object MathEngine {
             steps = finalSteps,
             confidence = confidence,
             source = source,
-            isEquation = false
+            isEquation = false,
+            originalRecognizedExpression = rawInput.trim()
         )
     }
 
@@ -315,7 +328,8 @@ object MathEngine {
                 ),
                 confidence = confidence,
                 source = source,
-                isEquation = true
+                isEquation = true,
+                originalRecognizedExpression = rawInput.trim()
             )
         }
 

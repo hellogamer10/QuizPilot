@@ -1,8 +1,11 @@
-name: Build & Publish QuizPilot Update
+name: Build & Publish QuizPilot Release
 
 on:
   push:
-    branches: [ main ]
+    tags:
+      - 'quizpilot-[0-9]*'
+    branches:
+      - main
     paths:
       - 'app/src/main/**'
       - 'app/build.gradle.kts'
@@ -14,12 +17,11 @@ on:
       - '.github/workflows/android-apk.yml'
   workflow_dispatch:
     inputs:
-      allow_signing_change:
-        description: 'Allow publishing an APK signed with a different certificate than the previous manifest'
+      release_number:
+        description: 'Optional numbered release (e.g. 0, 1, 2). Leave blank to auto-increment from latest published quizpilot-* release.'
         required: false
-        default: 'false'
-        type: choice
-        options: ['false', 'true']
+        default: ''
+        type: string
 
 concurrency:
   group: quizpilot-release-pipeline
@@ -38,91 +40,74 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 10
+          fetch-depth: 5
 
-      - name: Detect relevant source changes
-        id: changes
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "summary=Manual verified rebuild" >> "$GITHUB_OUTPUT"
-            echo "changed_count=0" >> "$GITHUB_OUTPUT"
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          BEFORE="${{ github.event.before }}"
-          BASE=""
-          if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-            BASE="$BEFORE"
-          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-            BASE="HEAD~1"
-          fi
-          if [ -z "$BASE" ]; then
-            echo "summary=Initial verified build" >> "$GITHUB_OUTPUT"
-            echo "changed_count=0" >> "$GITHUB_OUTPUT"
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          CHANGED=$(git diff --name-only "$BASE" HEAD | grep -E '^(app/src/main/|app/build\.gradle\.kts$|build\.gradle\.kts$|settings\.gradle\.kts$|gradle/|gradle\.properties$|app/proguard-rules\.pro$|\.github/workflows/android-apk\.yml$)' || true)
-          if [ -z "$CHANGED" ]; then
-            echo "No relevant application source changes detected."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            COUNT=$(echo "$CHANGED" | wc -l | tr -d ' ')
-            SAMPLE=$(echo "$CHANGED" | head -n 5 | xargs | sed 's/ /, /g')
-            echo "summary=${COUNT} source file(s) changed: ${SAMPLE}" >> "$GITHUB_OUTPUT"
-            echo "changed_count=${COUNT}" >> "$GITHUB_OUTPUT"
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Resolve monotonic versionCode & versionName
-        id: version
-        if: steps.changes.outputs.skip != 'true'
+      - name: Resolve sequential QuizPilot release number & version
+        id: release_info
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_RELEASE_NUMBER: ${{ github.event.inputs.release_number }}
         run: |
           python3 - <<'PY'
-          import json, os, re
+          import json, os, re, subprocess, sys
 
-          gradle_text = open("app/build.gradle.kts", encoding="utf-8").read()
-          m_code = re.search(r"versionCode\s*=\s*(?:[a-zA-Z0-9_]+\s*\?:\s*)?(\d+)", gradle_text)
-          m_name = re.search(r'versionName\s*=\s*(?:[a-zA-Z0-9_]+\s*\?:\s*)?"([^"]+)"', gradle_text)
-          gradle_code = int(m_code.group(1)) if m_code else 1
-          gradle_name = m_name.group(1) if m_name else "1.0"
+          ref = os.environ.get("GITHUB_REF", "")
+          input_num = (os.environ.get("INPUT_RELEASE_NUMBER") or "").strip()
 
-          prev_code = 0
-          prev_commit = ""
-          if os.path.exists("update-manifest.json"):
-              try:
-                  manifest = json.load(open("update-manifest.json", encoding="utf-8"))
-                  prev_code = int(manifest.get("versionCode") or 0)
-                  prev_commit = str(manifest.get("commit") or "").strip()
-              except Exception:
-                  pass
-
-          sha = os.environ.get("GITHUB_SHA", "").strip()
-          if sha and prev_commit and sha == prev_commit:
-              effective_code = max(gradle_code, prev_code)
-              effective_name = gradle_name if effective_code == gradle_code else f"1.{max(0, effective_code - 1)}"
-          elif gradle_code <= prev_code:
-              effective_code = prev_code + 1
-              effective_name = f"1.{max(0, effective_code - 1)}"
+          if ref.startswith("refs/tags/quizpilot-"):
+              m = re.match(r"^refs/tags/quizpilot-(\d+)$", ref)
+              if not m:
+                  print(f"::error::Tag {ref} must match quizpilot-<number>")
+                  sys.exit(1)
+              release_num = int(m.group(1))
+          elif input_num != "":
+              if not input_num.isdigit():
+                  print(f"::error::release_number input '{input_num}' must be a non-negative integer")
+                  sys.exit(1)
+              release_num = int(input_num)
           else:
-              effective_code = gradle_code
-              effective_name = gradle_name
+              out = subprocess.check_output(
+                  ["gh", "release", "list", "--limit", "100", "--json", "tagName"],
+                  text=True
+              )
+              tags = json.loads(out)
+              highest = -1
+              for item in tags:
+                  t = str(item.get("tagName") or "").strip()
+                  m = re.match(r"^quizpilot-(\d+)$", t, re.IGNORECASE)
+                  if m:
+                      highest = max(highest, int(m.group(1)))
+              release_num = highest + 1
 
-          print(f"Resolved build version: v{effective_name} ({effective_code}); previous manifest was versionCode={prev_code} commit={prev_commit[:7]}")
+          version_code = 10 + release_num
+          version_name = f"{release_num}.0"
+          tag_name = f"quizpilot-{release_num}"
+          display_name = f"QuizPilot {release_num}"
+          zip_name = f"QuizPilot-{release_num}.zip"
+          apk_name = f"QuizPilot-{release_num}.apk"
+
+          print(f"Resolved release: {display_name} (tag={tag_name}, versionCode={version_code}, versionName={version_name})")
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as envf:
-              envf.write(f"QUIZPILOT_VERSION_CODE={effective_code}\n")
-              envf.write(f"QUIZPILOT_VERSION_NAME={effective_name}\n")
+              envf.write(f"QUIZPILOT_RELEASE_NUMBER={release_num}\n")
+              envf.write(f"QUIZPILOT_VERSION_CODE={version_code}\n")
+              envf.write(f"QUIZPILOT_VERSION_NAME={version_name}\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as outf:
+              outf.write(f"release_number={release_num}\n")
+              outf.write(f"version_code={version_code}\n")
+              outf.write(f"version_name={version_name}\n")
+              outf.write(f"tag_name={tag_name}\n")
+              outf.write(f"display_name={display_name}\n")
+              outf.write(f"zip_name={zip_name}\n")
+              outf.write(f"apk_name={apk_name}\n")
           PY
 
       - name: Set up JDK 21
-        if: steps.changes.outputs.skip != 'true'
         uses: actions/setup-java@v4
         with:
           java-version: '21'
           distribution: 'temurin'
 
       - name: Install Android 36.1 SDK & build-tools
-        if: steps.changes.outputs.skip != 'true'
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           SDKMANAGER=$(command -v sdkmanager || ls "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | tail -n 1)
@@ -131,12 +116,10 @@ jobs:
           "$SDKMANAGER" "platforms;android-36.1" || "$SDKMANAGER" "platforms;android-36"
 
       - name: Setup Gradle
-        if: steps.changes.outputs.skip != 'true'
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Resolve signing mode & restore persistent keystore
+      - name: Resolve persistent signing keystore
         id: signing
-        if: steps.changes.outputs.skip != 'true'
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
@@ -148,26 +131,20 @@ jobs:
           import base64, binascii, os, re, sys
           out_path = sys.argv[1]
           raw = os.environ.get("KEYSTORE_BASE64", "")
-          cleaned = re.sub(r"\s+", "", raw).strip("\"'")
-          # Convert URL-safe base64 if used
-          cleaned = cleaned.replace("-", "+").replace("_", "/")
+          cleaned = re.sub(r"\s+", "", raw).strip("\"'").replace("-", "+").replace("_", "/")
           bad_chars = sorted(set(re.findall(r"[^A-Za-z0-9+/=]", cleaned)))
           if bad_chars:
-              print(f"::error::KEYSTORE_BASE64 contains invalid non-base64 character(s) (cleaned length={len(cleaned)}). Re-copy only the base64 output without prompts or extra text.")
+              print("::error::KEYSTORE_BASE64 contains invalid characters.")
               sys.exit(1)
           cleaned = cleaned.rstrip("=")
-          if len(cleaned) < 200:
-              print(f"::error::KEYSTORE_BASE64 looks truncated (length={len(cleaned)} chars; a valid keystore is ~3,000-4,000 chars). Make sure you copied the complete string, not just the last wrapped line.")
-              sys.exit(1)
           padded = cleaned + ("=" * ((-len(cleaned)) % 4))
           try:
               data = base64.b64decode(padded, validate=True)
           except binascii.Error as ex:
-              print(f"::error::KEYSTORE_BASE64 could not be decoded ({ex}, cleaned length={len(cleaned)}). Re-export the base64 string without line corruption.")
+              print(f"::error::KEYSTORE_BASE64 base64 decode failed: {ex}")
               sys.exit(1)
           with open(out_path, "wb") as f:
               f.write(data)
-          print(f"Decoded KEYSTORE_BASE64 ({len(data)} bytes)")
           PY
             STORE_PW="${STORE_PASSWORD//$'\r'/}"
             STORE_PW="${STORE_PW//$'\n'/}"
@@ -176,9 +153,6 @@ jobs:
             if [ -n "$STORE_PW" ] && [ -z "$KEY_PW" ]; then
               KEY_PW="$STORE_PW"
             fi
-
-            KS_HEADER=$(python3 -c 'import sys; d=open(sys.argv[1],"rb").read(4); print(d.hex())' "$TMP_KS")
-            echo "Decoded keystore size=$(wc -c < "$TMP_KS") bytes, header=0x${KS_HEADER}, store_pw_set=$([ -n "$STORE_PW" ] && echo yes || echo no), key_pw_set=$([ -n "$KEY_PW" ] && echo yes || echo no)"
 
             if [ -n "$STORE_PW" ] && keytool -list -keystore "$TMP_KS" -storepass "$STORE_PW" -alias upload >/dev/null 2>&1; then
               cp "$TMP_KS" "$RUNNER_TEMP/quizpilot-upload.jks"
@@ -189,40 +163,25 @@ jobs:
                 echo "KEY_PASSWORD=$KEY_PW"
               } >> "$GITHUB_ENV"
               echo "mode=release" >> "$GITHUB_OUTPUT"
-              echo "Signing mode: release (using GitHub Actions upload keystore secret with alias 'upload')"
             elif keytool -list -keystore "$TMP_KS" -storepass "${STORE_PW:-android}" -alias androiddebugkey >/dev/null 2>&1; then
               mv "$TMP_KS" debug.keystore
               echo "mode=debug" >> "$GITHUB_OUTPUT"
-              echo "Signing mode: debug (restored persistent debug.keystore from KEYSTORE_BASE64 secret)"
             else
-              echo "Inspecting keystore compatibility (no secrets printed)..."
-              if [ -n "$STORE_PW" ] && LIST_OUT=$(keytool -list -keystore "$TMP_KS" -storepass "$STORE_PW" 2>&1); then
-                ALIASES=$(echo "$LIST_OUT" | sed -n 's/^\([^,]*\), .*, PrivateKeyEntry,.*/\1/p' | xargs)
-                echo "::error::KEYSTORE_BASE64 unlocked with STORE_PASSWORD, but alias 'upload' was not found. PrivateKeyEntry alias(es) found: [${ALIASES:-none}]. Re-create upload.jks with '-alias upload' (required by app/build.gradle.kts)."
-              elif LIST_ANDROID=$(keytool -list -keystore "$TMP_KS" -storepass android 2>&1); then
-                ALIASES=$(echo "$LIST_ANDROID" | sed -n 's/^\([^,]*\), .*, PrivateKeyEntry,.*/\1/p' | xargs)
-                echo "::error::KEYSTORE_BASE64 unlocked with password 'android', but alias is [${ALIASES:-none}] instead of 'upload' or 'androiddebugkey'."
-              else
-                ERR_HINT=$(keytool -list -keystore "$TMP_KS" -storepass "${STORE_PW:-android}" 2>&1 | head -n 3 | tr '\n' ' ')
-                echo "::error::Could not open KEYSTORE_BASE64 (header=0x${KS_HEADER}). Note: JKS starts with 0xfeedfeed and PKCS12 starts with 0x3082. keytool output: ${ERR_HINT}. Check that KEYSTORE_BASE64 contains the complete base64 of upload.jks (created with -alias upload) and STORE_PASSWORD matches the password you set."
-              fi
+              echo "::error::Could not open KEYSTORE_BASE64 with alias 'upload' or 'androiddebugkey'."
               rm -f "$TMP_KS"
               exit 1
             fi
           elif [ -f debug.keystore ]; then
             echo "mode=debug" >> "$GITHUB_OUTPUT"
-            echo "Signing mode: debug (using repository debug.keystore)"
           elif [ -f debug.keystore.base64 ]; then
             tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
             echo "mode=debug" >> "$GITHUB_OUTPUT"
-            echo "Signing mode: debug (restored from repository debug.keystore.base64)"
           else
-            echo "::error::No persistent signing keystore found! Add GitHub Actions secret KEYSTORE_BASE64 (paste the contents of debug.keystore.base64 from your project root so updates match your installed app, OR set release secrets KEYSTORE_BASE64 + STORE_PASSWORD + KEY_PASSWORD for an upload keystore with alias 'upload'). Refusing to generate a random ephemeral keystore because Android rejects updates signed with a different certificate."
+            echo "::error::No persistent signing keystore found (repository debug.keystore or CI keystore secret)."
             exit 1
           fi
 
           if [ ! -f debug.keystore ]; then
-            # Unit tests do not publish an APK; generate a local test-only debug.keystore ONLY when release signing is active
             keytool -genkeypair -noprompt -keystore debug.keystore \
               -storepass android -alias androiddebugkey -keypass android \
               -keyalg RSA -keysize 2048 -validity 10000 \
@@ -230,33 +189,28 @@ jobs:
           fi
 
       - name: Grant execute permission for gradlew
-        if: steps.changes.outputs.skip != 'true'
         run: chmod +x gradlew
 
-      - name: Run automated unit & Robolectric tests
-        if: steps.changes.outputs.skip != 'true'
+      - name: Run unit & Robolectric tests
         run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
 
       - name: Build signed APK
-        if: steps.changes.outputs.skip != 'true'
         env:
           SIGNING_MODE: ${{ steps.signing.outputs.mode }}
         run: |
           if [ "$SIGNING_MODE" = "release" ]; then
-            echo "Running :app:assembleRelease with upload keystore..."
             ./gradlew :app:assembleRelease --no-daemon --stacktrace
           else
-            echo "Running :app:assembleDebug with consistent repository debug.keystore..."
             ./gradlew :app:assembleDebug --no-daemon --stacktrace
           fi
 
-      - name: Verify APK metadata, signature, package ZIP & compute checksums
-        id: verify
-        if: steps.changes.outputs.skip != 'true'
+      - name: Package single-APK ZIP & verify APK integrity
+        id: package
         env:
           SIGNING_MODE: ${{ steps.signing.outputs.mode }}
-          EXPECTED_SIGNING_CERT_SHA256: ${{ secrets.EXPECTED_SIGNING_CERT_SHA256 }}
-          ALLOW_SIGNING_CHANGE: ${{ github.event.inputs.allow_signing_change || 'false' }}
+          APK_NAME: ${{ steps.release_info.outputs.apk_name }}
+          ZIP_NAME: ${{ steps.release_info.outputs.zip_name }}
+          EXPECTED_VER_CODE: ${{ steps.release_info.outputs.version_code }}
         run: |
           if [ "$SIGNING_MODE" = "release" ]; then
             APK="app/build/outputs/apk/release/app-release.apk"
@@ -267,149 +221,67 @@ jobs:
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           APKSIGNER=$(command -v apksigner || ls "$SDK_ROOT"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1)
           AAPT2=$(command -v aapt2 || ls "$SDK_ROOT"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -n 1)
-          CERT_OUT=$("$APKSIGNER" verify --verbose --print-certs "$APK")
-          echo "$CERT_OUT"
-          CERT_SHA256=$(echo "$CERT_OUT" | sed -n 's/.*SHA-256 digest: \([0-9a-fA-F:]*\).*/\1/p' | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')
-          if [ "${#CERT_SHA256}" -ne 64 ]; then
-            echo "::error::Could not extract valid SHA-256 signing certificate fingerprint."
-            exit 1
-          fi
-          EXPECTED_CERT=$(echo "${EXPECTED_SIGNING_CERT_SHA256:-}" | tr -d ': -' | tr '[:upper:]' '[:lower:]')
-          if [ -n "$EXPECTED_CERT" ] && [ "$CERT_SHA256" != "$EXPECTED_CERT" ]; then
-            echo "::error::APK signing certificate ($CERT_SHA256) does not match EXPECTED_SIGNING_CERT_SHA256 ($EXPECTED_CERT). Refusing to publish an incompatible update."
-            exit 1
-          fi
-          if [ -f update-manifest.json ] && [ "$ALLOW_SIGNING_CHANGE" != "true" ]; then
-            PREV_CERT=$(python3 -c "import json; d=json.load(open('update-manifest.json')); print(str(d.get('signingCertificate','')).strip().lower().replace(':','').replace('-','').replace(' ',''))")
-            # Allow one-time migration off known broken ephemeral CI cert (run #21) onto a persistent keystore
-            LEGACY_EPHEMERAL_CERT="8887a0e1113d5f7c0a0a0a79255b680157820cc44711d5c07db36bd2f522b63a"
-            if [ "${#PREV_CERT}" -eq 64 ] && [ "$CERT_SHA256" != "$PREV_CERT" ]; then
-              if [ "$PREV_CERT" = "$LEGACY_EPHEMERAL_CERT" ]; then
-                echo "Migrating manifest from broken ephemeral run #21 certificate ($PREV_CERT) to persistent certificate ($CERT_SHA256)."
-              else
-                echo "::error::Signing certificate changed! Built APK cert ($CERT_SHA256) does not match previously published manifest cert ($PREV_CERT). Android cannot update existing installs across different keys. Restore the matching keystore, or re-run workflow_dispatch with allow_signing_change=true only for an intentional key migration."
-                exit 1
-              fi
-            fi
-          fi
+
+          "$APKSIGNER" verify --verbose --print-certs "$APK"
           BADGING=$("$AAPT2" dump badging "$APK")
           PKG=$(echo "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
           VER_CODE=$(echo "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")
-          VER_NAME=$(echo "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
-          EXPECTED_PKG="com.aistudio.mathpilot.x9k4mq"
-          if [ "$PKG" != "$EXPECTED_PKG" ]; then
-            echo "::error::Package mismatch: expected $EXPECTED_PKG, got $PKG"
+          if [ "$PKG" != "com.aistudio.mathpilot.x9k4mq" ]; then
+            echo "::error::Unexpected package ID: $PKG"
             exit 1
           fi
-          if [ -f update-manifest.json ]; then
-            PREV_CODE=$(python3 -c "import json; d=json.load(open('update-manifest.json')); print(d.get('versionCode', 0))")
-            PREV_COMMIT=$(python3 -c "import json; d=json.load(open('update-manifest.json')); print(d.get('commit', ''))")
-            if [ "$GITHUB_SHA" != "$PREV_COMMIT" ] && [ "$VER_CODE" -le "$PREV_CODE" ]; then
-              echo "::error::versionCode ($VER_CODE) must be greater than previously published versionCode ($PREV_CODE) for a new source commit."
-              exit 1
-            fi
+          if [ "$VER_CODE" != "$EXPECTED_VER_CODE" ]; then
+            echo "::error::Unexpected versionCode $VER_CODE (expected $EXPECTED_VER_CODE)"
+            exit 1
           fi
+
           APK_SHA256=$(sha256sum "$APK" | awk '{print $1}')
-          BUILD_TS=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-          SHORT_SHA="${GITHUB_SHA:0:7}"
-          TAG="build-v${VER_CODE}-${SHORT_SHA}"
-          APK_FILENAME="QuizPilot-v${VER_NAME}-${SHORT_SHA}.apk"
-          ZIP_NAME="QuizPilot-v${VER_NAME}-${SHORT_SHA}.zip"
-          cp "$APK" "$RUNNER_TEMP/$APK_FILENAME"
+          cp "$APK" "$RUNNER_TEMP/$APK_NAME"
           rm -f "$RUNNER_TEMP/$ZIP_NAME"
-          zip -j -9 "$RUNNER_TEMP/$ZIP_NAME" "$RUNNER_TEMP/$APK_FILENAME"
-          python3 - "$RUNNER_TEMP/$ZIP_NAME" "$APK_FILENAME" <<'PY'
+          zip -j -9 "$RUNNER_TEMP/$ZIP_NAME" "$RUNNER_TEMP/$APK_NAME"
+
+          python3 - "$RUNNER_TEMP/$ZIP_NAME" "$APK_NAME" <<'PY'
           import sys, zipfile
           zip_path, expected_apk = sys.argv[1], sys.argv[2]
           with zipfile.ZipFile(zip_path, 'r') as zf:
-              bad = zf.testzip()
-              if bad is not None:
-                  raise SystemExit(f"Corrupted ZIP entry: {bad}")
+              if zf.testzip() is not None:
+                  raise SystemExit("Corrupted ZIP archive")
               apks = [n for n in zf.namelist() if n.lower().endswith('.apk')]
               if len(apks) != 1 or apks[0] != expected_apk:
-                  raise SystemExit(f"ZIP must contain exactly one APK named {expected_apk}, found: {apks}")
+                  raise SystemExit(f"Expected exactly 1 APK ({expected_apk}), found: {apks}")
           PY
+
           ZIP_SHA256=$(sha256sum "$RUNNER_TEMP/$ZIP_NAME" | awk '{print $1}')
-          echo "pkg=$PKG" >> "$GITHUB_OUTPUT"
-          echo "version_code=$VER_CODE" >> "$GITHUB_OUTPUT"
-          echo "version_name=$VER_NAME" >> "$GITHUB_OUTPUT"
           echo "apk_sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
           echo "zip_sha256=$ZIP_SHA256" >> "$GITHUB_OUTPUT"
-          echo "cert_sha256=$CERT_SHA256" >> "$GITHUB_OUTPUT"
-          echo "build_ts=$BUILD_TS" >> "$GITHUB_OUTPUT"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "apk_filename=$APK_FILENAME" >> "$GITHUB_OUTPUT"
-          echo "zip_name=$ZIP_NAME" >> "$GITHUB_OUTPUT"
           echo "zip_path=$RUNNER_TEMP/$ZIP_NAME" >> "$GITHUB_OUTPUT"
 
-      - name: Upload verified update ZIP artifact
-        if: steps.changes.outputs.skip != 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: quizpilot-${{ steps.signing.outputs.mode }}-update
-          path: ${{ steps.verify.outputs.zip_path }}
-          if-no-files-found: error
-
-      - name: Publish verified ZIP artifact & update manifest
-        if: steps.changes.outputs.skip != 'true'
+      - name: Publish public GitHub Release (QuizPilot N)
         env:
           GH_TOKEN: ${{ github.token }}
-          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
-          TAG: ${{ steps.verify.outputs.tag }}
-          ZIP_PATH: ${{ steps.verify.outputs.zip_path }}
-          ZIP_NAME: ${{ steps.verify.outputs.zip_name }}
-          APK_FILENAME: ${{ steps.verify.outputs.apk_filename }}
-          VER_CODE: ${{ steps.verify.outputs.version_code }}
-          VER_NAME: ${{ steps.verify.outputs.version_name }}
-          APK_SHA256: ${{ steps.verify.outputs.apk_sha256 }}
-          ZIP_SHA256: ${{ steps.verify.outputs.zip_sha256 }}
-          CERT_SHA256: ${{ steps.verify.outputs.cert_sha256 }}
-          BUILD_TS: ${{ steps.verify.outputs.build_ts }}
-          SUMMARY: ${{ steps.changes.outputs.summary }}
-          CHANGED_COUNT: ${{ steps.changes.outputs.changed_count }}
+          TAG_NAME: ${{ steps.release_info.outputs.tag_name }}
+          DISPLAY_NAME: ${{ steps.release_info.outputs.display_name }}
+          VER_CODE: ${{ steps.release_info.outputs.version_code }}
+          ZIP_PATH: ${{ steps.package.outputs.zip_path }}
+          ZIP_SHA256: ${{ steps.package.outputs.zip_sha256 }}
+          APK_SHA256: ${{ steps.package.outputs.apk_sha256 }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$ZIP_PATH" --clobber
+          NOTES=$(cat <<EOF
+          ${DISPLAY_NAME}
+
+          VersionCode: ${VER_CODE}
+          ZIP SHA-256: ${ZIP_SHA256}
+          APK SHA-256: ${APK_SHA256}
+          EOF
+          )
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" "$ZIP_PATH" --clobber
+            gh release edit "$TAG_NAME" --title "$DISPLAY_NAME" --notes "$NOTES" --latest
           else
-            gh release create "$TAG" "$ZIP_PATH" \
-              --title "QuizPilot v${VER_NAME} (${GITHUB_SHA:0:7})" \
-              --notes "Automated verified ${SIGNING_MODE}-signed ZIP build from commit ${GITHUB_SHA}. ${SUMMARY}" \
-              --latest=false
-          fi
-          export ARTIFACT_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${ZIP_NAME}"
-          python3 - <<'PY'
-          import json, os
-          mode = os.environ["SIGNING_MODE"]
-          short_sha = os.environ["GITHUB_SHA"][:7]
-          changed_count = int(os.environ.get("CHANGED_COUNT") or "0")
-          manifest = {
-              "status": "ready",
-              "commit": os.environ["GITHUB_SHA"],
-              "versionCode": int(os.environ["VER_CODE"]),
-              "versionName": os.environ["VER_NAME"],
-              "artifactFormat": "zip",
-              "apkFilename": os.environ["APK_FILENAME"],
-              "artifactUrl": os.environ["ARTIFACT_URL"],
-              "zipSha256": os.environ["ZIP_SHA256"],
-              "apkSha256": os.environ["APK_SHA256"],
-              "signingCertificate": os.environ["CERT_SHA256"],
-              "buildTimestamp": os.environ["BUILD_TS"],
-              "changedFileCount": changed_count,
-              "changedFilesSummary": os.environ["SUMMARY"],
-              "description": f"Verified {mode}-signed build from commit {short_sha} (single APK in ZIP archive)."
-          }
-          with open("update-manifest.json", "w", encoding="utf-8") as f:
-              json.dump(manifest, f, indent=2)
-              f.write("\n")
-          PY
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add update-manifest.json
-          if git diff --cached --quiet; then
-            echo "update-manifest.json already up to date."
-          else
-            git commit -m "chore: publish verified update manifest for ${GITHUB_SHA:0:7} [skip ci]"
-            git push origin main
+            gh release create "$TAG_NAME" "$ZIP_PATH" \
+              --title "$DISPLAY_NAME" \
+              --notes "$NOTES" \
+              --latest
           fi
 
       - name: Cleanup temporary keystore

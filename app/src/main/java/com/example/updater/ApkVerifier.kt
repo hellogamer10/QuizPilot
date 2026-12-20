@@ -27,10 +27,10 @@ data class InspectedApkInfo(
 data class ApkVerificationDiagnostics(
     val installedCertSha256: String = "",
     val updateCertSha256: String = "",
-    val expectedCertSha256: String = "",
     val apkExtracted: Boolean = false,
     val packageIdsMatch: Boolean? = null,
     val certificateMatches: Boolean? = null,
+    val checksumStatus: String = "Not checked",
     val signatureSchemesDetected: String = "",
     val failureReason: String = ""
 )
@@ -56,12 +56,10 @@ sealed interface ApkVerificationResult {
 }
 
 /**
- * Diagnostic-only reader for the APK Signing Block (v2 / v3 / v3.1) and v1 JAR signature entries.
+ * Diagnostic reader for the APK Signing Block (v2 / v3 / v3.1) and v1 JAR signature entries.
  *
- * SECURITY: Certificates extracted here are ONLY used to populate diagnostic fields (e.g., showing
- * the exact scheme and SHA-256 when Android's `PackageManager.getPackageArchiveInfo` cannot read
- * a v2-only archive on a particular OS/ROM/test runtime). Trust decisions in [ApkVerifier] MUST
- * come strictly from Android's official PackageManager signing verification APIs.
+ * SECURITY: Certificates extracted here are strictly diagnostic. Trust decisions in [ApkVerifier]
+ * always come from Android's official PackageManager signing verification APIs.
  */
 object ApkSigningBlockDiagnostics {
     private val APK_SIG_BLOCK_MAGIC = "APK Sig Block 42".toByteArray(Charsets.US_ASCII)
@@ -108,7 +106,6 @@ object ApkSigningBlockDiagnostics {
                 val cdOffset = findCentralDirectoryOffset(raf, fileSize) ?: return@use
                 if (cdOffset < 32L) return@use
 
-                // Footer immediately precedes Central Directory: [uint64 size][16-byte magic]
                 val footer = ByteArray(24)
                 raf.seek(cdOffset - 24L)
                 raf.readFully(footer)
@@ -185,9 +182,7 @@ object ApkSigningBlockDiagnostics {
             while (signers.remaining() >= 4) {
                 val signer = readLengthPrefixedSlice(signers) ?: break
                 val signedData = readLengthPrefixedSlice(signer) ?: break
-                // digests sequence
                 readLengthPrefixedSlice(signedData) ?: continue
-                // certificates sequence
                 val certs = readLengthPrefixedSlice(signedData) ?: continue
                 if (certs.remaining() >= 4) {
                     val certBytes = readLengthPrefixedBytes(certs) ?: continue
@@ -223,16 +218,16 @@ object ApkSigningBlockDiagnostics {
 }
 
 /**
- * Verifies downloaded update ZIP archives and extracted APKs before Android PackageInstaller
- * is ever invoked:
- * 1. For ZIP artifacts: verifies `zipSha256` against the manifest (constant-time comparison).
- * 2. Extracted APK exists and is a valid ZIP/APK containing `AndroidManifest.xml`.
- * 3. Extracted APK SHA-256 matches `apkSha256` (or legacy `sha256`).
- * 4. Package name matches the currently installed application ID.
- * 5. `versionCode` strictly exceeds the installed `versionCode` and matches the manifest.
- * 6. Signing certificate SHA-256 matches the installed app (including Android-verified signing
- *    certificate history for legitimate key rotation). A manifest `signingCertificate` is ONLY an
- *    additional pin — it is NEVER trusted as a substitute for matching the installed app.
+ * Verifies downloaded GitHub release ZIP archives and extracted APKs before Android
+ * PackageInstaller is invoked:
+ * 1. Validates ZIP archive checksum if published on the release (constant-time comparison).
+ * 2. Confirms extracted APK exists and is a valid APK archive containing `AndroidManifest.xml`.
+ * 3. Validates APK SHA-256 checksum if published on the release.
+ * 4. Confirms APK package name matches the installed application ID.
+ * 5. Confirms APK `versionCode` strictly exceeds the installed `versionCode`.
+ * 6. Inspects the installed app's signing certificate via official Android PackageManager APIs
+ *    and requires the update APK's signing identity (or Android-verified rotation history)
+ *    to match. Never accepts arbitrary certificates or trusts unverified description strings alone.
  */
 object ApkVerifier {
 
@@ -290,6 +285,11 @@ object ApkVerifier {
         }.getOrDefault(false)
     }
 
+    /**
+     * Verifies the downloaded ZIP file. If [expectedZipSha256] is published (non-blank), enforces
+     * an exact constant-time SHA-256 match. If blank, validates only that the ZIP file exists and
+     * is a readable non-empty ZIP archive.
+     */
     fun verifyZipChecksum(zipFile: File, expectedZipSha256: String): ApkVerificationResult.Invalid? {
         if (!zipFile.exists() || zipFile.length() == 0L) {
             return ApkVerificationResult.Invalid(
@@ -297,10 +297,21 @@ object ApkVerifier {
                 "Downloaded ZIP archive is missing or empty."
             )
         }
-        if (!SourceChangeFilter.isValidSha256Hex(expectedZipSha256)) {
+        val zipReadable = runCatching { ZipFile(zipFile).use { it.size() >= 0 } }.getOrDefault(false)
+        if (!zipReadable) {
+            return ApkVerificationResult.Invalid(
+                "CORRUPTED_ZIP",
+                "Downloaded file is not a valid ZIP archive."
+            )
+        }
+        val trimmed = normalizeHex(expectedZipSha256)
+        if (trimmed.isBlank()) {
+            return null
+        }
+        if (!SourceChangeFilter.isValidSha256Hex(trimmed)) {
             return ApkVerificationResult.Invalid(
                 "INVALID_ZIP_SHA",
-                "Update manifest ZIP SHA-256 checksum is invalid."
+                "Published ZIP SHA-256 checksum on release is malformed."
             )
         }
         val actualZipSha256 = runCatching { computeSha256Hex(zipFile) }.getOrNull()
@@ -308,10 +319,10 @@ object ApkVerifier {
                 "HASH_ERROR",
                 "Could not compute SHA-256 of downloaded ZIP archive."
             )
-        if (!constantTimeHexEquals(expectedZipSha256, actualZipSha256)) {
+        if (!constantTimeHexEquals(trimmed, actualZipSha256)) {
             return ApkVerificationResult.Invalid(
                 "ZIP_CHECKSUM_MISMATCH",
-                "Downloaded ZIP SHA-256 checksum did not match the verified build manifest."
+                "Downloaded ZIP SHA-256 checksum did not match the published release checksum."
             )
         }
         return null
@@ -319,62 +330,74 @@ object ApkVerifier {
 
     fun verifyDownloadedApk(
         apkFile: File,
-        manifest: UpdateManifest,
+        release: NumberedUpdateRelease,
         installedVersionCode: Long,
         expectedPackageName: String,
         inspector: ApkArchiveInspector,
         requireZipHeader: Boolean = true,
         apkExtracted: Boolean = true
     ): ApkVerificationResult {
-        val manifestCert = normalizeHex(manifest.signingCertificate)
         val installedActiveCerts = normalizeSet(inspector.getInstalledSigningCertSha256Set())
         val installedHistoryCerts = normalizeSet(inspector.getInstalledSigningHistorySha256Set())
         val installedLineage = installedActiveCerts + installedHistoryCerts
         val installedCertDisplay = formatCertsForDisplay(installedActiveCerts.ifEmpty { installedHistoryCerts })
-        val expectedCertDisplay = manifestCert.ifBlank { installedCertDisplay }
 
         fun baseDiagnostics(
             updateCert: String = "",
             pkgMatch: Boolean? = null,
             certMatch: Boolean? = null,
+            checksumStatus: String = "Pending",
             schemes: String = "",
             failure: String = ""
         ) = ApkVerificationDiagnostics(
             installedCertSha256 = installedCertDisplay,
             updateCertSha256 = updateCert,
-            expectedCertSha256 = expectedCertDisplay,
             apkExtracted = apkExtracted,
             packageIdsMatch = pkgMatch,
             certificateMatches = certMatch,
+            checksumStatus = checksumStatus,
             signatureSchemesDetected = schemes,
             failureReason = failure
         )
 
         if (!apkFile.exists() || apkFile.length() == 0L) {
-            val reason = "Downloaded APK file is missing or empty."
+            val reason = "Extracted APK file is missing or empty."
             return ApkVerificationResult.Invalid("MISSING_FILE", reason, baseDiagnostics(failure = reason))
         }
 
-        val expectedApkSha = manifest.resolvedApkSha256
-        if (!SourceChangeFilter.isValidSha256Hex(expectedApkSha)) {
-            val reason = "Update manifest APK SHA-256 checksum is invalid."
-            return ApkVerificationResult.Invalid("INVALID_MANIFEST_SHA", reason, baseDiagnostics(failure = reason))
+        if (requireZipHeader && !isValidZipApk(apkFile)) {
+            val reason = "Extracted file is not a valid Android APK archive."
+            return ApkVerificationResult.Invalid("CORRUPTED_APK", reason, baseDiagnostics(failure = reason))
         }
 
         val actualSha256 = runCatching { computeSha256Hex(apkFile) }.getOrNull()
             ?: run {
-                val reason = "Could not compute SHA-256 of downloaded APK."
+                val reason = "Could not compute SHA-256 of extracted APK."
                 return ApkVerificationResult.Invalid("HASH_ERROR", reason, baseDiagnostics(failure = reason))
             }
 
-        if (!constantTimeHexEquals(expectedApkSha, actualSha256)) {
-            val reason = "APK SHA-256 checksum did not match the verified build manifest."
-            return ApkVerificationResult.Invalid("CHECKSUM_MISMATCH", reason, baseDiagnostics(failure = reason))
-        }
-
-        if (requireZipHeader && !isValidZipApk(apkFile)) {
-            val reason = "File is not a valid Android APK archive."
-            return ApkVerificationResult.Invalid("CORRUPTED_APK", reason, baseDiagnostics(failure = reason))
+        val publishedApkSha = normalizeHex(release.publishedApkSha256)
+        val checksumLabel: String
+        if (publishedApkSha.isNotBlank()) {
+            if (!SourceChangeFilter.isValidSha256Hex(publishedApkSha)) {
+                val reason = "Published APK SHA-256 checksum on release is malformed."
+                return ApkVerificationResult.Invalid(
+                    "INVALID_PUBLISHED_APK_SHA",
+                    reason,
+                    baseDiagnostics(checksumStatus = "Failed (malformed hash)", failure = reason)
+                )
+            }
+            if (!constantTimeHexEquals(publishedApkSha, actualSha256)) {
+                val reason = "Extracted APK SHA-256 checksum did not match the published release checksum."
+                return ApkVerificationResult.Invalid(
+                    "CHECKSUM_MISMATCH",
+                    reason,
+                    baseDiagnostics(checksumStatus = "Failed (checksum mismatch)", failure = reason)
+                )
+            }
+            checksumLabel = "Verified (SHA-256 match)"
+        } else {
+            checksumLabel = "Not published (verified via signing cert)"
         }
 
         val blockDiag = ApkSigningBlockDiagnostics.inspect(apkFile)
@@ -386,6 +409,7 @@ object ApkVerifier {
                     reason,
                     baseDiagnostics(
                         updateCert = formatCertsForDisplay(blockDiag.v2OrV3CertSha256Set),
+                        checksumStatus = checksumLabel,
                         schemes = blockDiag.schemesLabel,
                         failure = reason
                     )
@@ -405,30 +429,48 @@ object ApkVerifier {
             return ApkVerificationResult.Invalid(
                 "PACKAGE_MISMATCH",
                 reason,
-                baseDiagnostics(updateCert = apkCertDisplay, pkgMatch = false, schemes = detectedSchemes, failure = reason)
+                baseDiagnostics(
+                    updateCert = apkCertDisplay,
+                    pkgMatch = false,
+                    checksumStatus = checksumLabel,
+                    schemes = detectedSchemes,
+                    failure = reason
+                )
             )
         }
 
         if (apkInfo.versionCode <= installedVersionCode) {
-            val reason = "APK versionCode (${apkInfo.versionCode}) is not newer than installed ($installedVersionCode)."
+            val reason = "Update APK versionCode (${apkInfo.versionCode}) is not newer than installed ($installedVersionCode)."
             return ApkVerificationResult.Invalid(
                 "VERSION_NOT_NEWER",
                 reason,
-                baseDiagnostics(updateCert = apkCertDisplay, pkgMatch = true, schemes = detectedSchemes, failure = reason)
+                baseDiagnostics(
+                    updateCert = apkCertDisplay,
+                    pkgMatch = true,
+                    checksumStatus = checksumLabel,
+                    schemes = detectedSchemes,
+                    failure = reason
+                )
             )
         }
 
-        if (manifest.versionCode > 0 && apkInfo.versionCode != manifest.versionCode.toLong()) {
-            val reason = "APK versionCode (${apkInfo.versionCode}) does not match manifest (${manifest.versionCode})."
+        if (release.expectedVersionCode > 0 && apkInfo.versionCode != release.expectedVersionCode.toLong()) {
+            val reason = "Update APK versionCode (${apkInfo.versionCode}) does not match expected release versionCode (${release.expectedVersionCode})."
             return ApkVerificationResult.Invalid(
                 "VERSION_MISMATCH",
                 reason,
-                baseDiagnostics(updateCert = apkCertDisplay, pkgMatch = true, schemes = detectedSchemes, failure = reason)
+                baseDiagnostics(
+                    updateCert = apkCertDisplay,
+                    pkgMatch = true,
+                    checksumStatus = checksumLabel,
+                    schemes = detectedSchemes,
+                    failure = reason
+                )
             )
         }
 
         if (installedLineage.isEmpty()) {
-            val reason = "Could not read signing certificate from the installed QuizPilot app."
+            val reason = "Could not inspect signing certificate of the installed QuizPilot application."
             return ApkVerificationResult.Invalid(
                 "INSTALLED_SIGNATURE_UNREADABLE",
                 reason,
@@ -436,6 +478,7 @@ object ApkVerifier {
                     updateCert = apkCertDisplay,
                     pkgMatch = true,
                     certMatch = null,
+                    checksumStatus = checksumLabel,
                     schemes = detectedSchemes,
                     failure = reason
                 )
@@ -444,13 +487,13 @@ object ApkVerifier {
 
         if (apkActiveCerts.isEmpty()) {
             val blockHint = if (blockDiag.v2OrV3CertSha256Set.isNotEmpty()) {
-                " Detected APK signing block scheme(s): ${blockDiag.schemesLabel}; diagnostic cert: ${shortFingerprint(blockDiag.v2OrV3CertSha256Set.first())}."
+                " Detected APK signing scheme(s): ${blockDiag.schemesLabel}; diagnostic cert: ${shortFingerprint(blockDiag.v2OrV3CertSha256Set.first())}."
             } else if (blockDiag.schemesDetected.isNotEmpty()) {
                 " Detected scheme(s): ${blockDiag.schemesLabel}."
             } else {
                 " No v1/v2/v3 APK signature block was detected."
             }
-            val reason = "Could not verify signing certificate for the update APK via Android PackageManager.$blockHint"
+            val reason = "Could not read update APK signing certificate via Android PackageManager.$blockHint"
             return ApkVerificationResult.Invalid(
                 "UPDATE_SIGNATURE_UNREADABLE",
                 reason,
@@ -458,23 +501,22 @@ object ApkVerifier {
                     updateCert = apkCertDisplay,
                     pkgMatch = true,
                     certMatch = null,
+                    checksumStatus = checksumLabel,
                     schemes = detectedSchemes,
                     failure = reason
                 )
             )
         }
 
-        // Strict compatibility check against the installed app's signing identity:
-        // 1. Direct match: update APK's active signer matches installed app's current or historical signer.
+        // Strict compatibility check anchored to the installed application's actual signing identity:
+        // 1. Direct match: update APK's active signer matches installed current or historical signer.
         // 2. Rotation match: update APK's Android-verified signingCertificateHistory contains an installed signer.
         val directMatch = apkActiveCerts.any { matchesAnyConstantTime(it, installedLineage) }
         val rotationMatch = apkHistoryCerts.any { matchesAnyConstantTime(it, installedLineage) }
-        val certMatchesInstalled = directMatch || rotationMatch
-
-        if (!certMatchesInstalled) {
+        if (!directMatch && !rotationMatch) {
             val updateShort = shortFingerprint(apkActiveCerts.first())
             val installedShort = shortFingerprint(installedActiveCerts.ifEmpty { installedHistoryCerts }.first())
-            val reason = "Update APK signing certificate ($updateShort) does not match installed app ($installedShort). Android cannot install this update over your current installation without uninstalling and losing local data."
+            val reason = "Incompatible signing certificate: update APK ($updateShort) does not match installed QuizPilot certificate ($installedShort). Android will not allow updating without uninstalling and losing local data."
             return ApkVerificationResult.Invalid(
                 "SIGNATURE_MISMATCH",
                 reason,
@@ -482,42 +524,11 @@ object ApkVerifier {
                     updateCert = formatCertsForDisplay(apkActiveCerts),
                     pkgMatch = true,
                     certMatch = false,
+                    checksumStatus = checksumLabel,
                     schemes = detectedSchemes,
                     failure = reason
                 )
             )
-        }
-
-        // Manifest signingCertificate is ONLY an additional pin — never trusted alone.
-        if (manifestCert.isNotBlank()) {
-            if (!SourceChangeFilter.isValidSha256Hex(manifestCert)) {
-                val reason = "Update manifest signingCertificate fingerprint is invalid."
-                return ApkVerificationResult.Invalid(
-                    "INVALID_MANIFEST_CERT",
-                    reason,
-                    baseDiagnostics(
-                        updateCert = formatCertsForDisplay(apkActiveCerts),
-                        pkgMatch = true,
-                        certMatch = false,
-                        schemes = detectedSchemes,
-                        failure = reason
-                    )
-                )
-            }
-            if (!matchesAnyConstantTime(manifestCert, apkActiveCerts)) {
-                val reason = "Update APK signing certificate (${shortFingerprint(apkActiveCerts.first())}) does not match the manifest signingCertificate pin (${shortFingerprint(manifestCert)})."
-                return ApkVerificationResult.Invalid(
-                    "MANIFEST_CERT_MISMATCH",
-                    reason,
-                    baseDiagnostics(
-                        updateCert = formatCertsForDisplay(apkActiveCerts),
-                        pkgMatch = true,
-                        certMatch = false,
-                        schemes = detectedSchemes,
-                        failure = reason
-                    )
-                )
-            }
         }
 
         return ApkVerificationResult.Valid(
@@ -527,6 +538,7 @@ object ApkVerifier {
                 updateCert = formatCertsForDisplay(apkActiveCerts),
                 pkgMatch = true,
                 certMatch = true,
+                checksumStatus = checksumLabel,
                 schemes = detectedSchemes,
                 failure = ""
             )

@@ -9,8 +9,8 @@ import androidx.core.content.FileProvider
 import com.example.BuildConfig
 import com.example.knowledge.HttpClientGateway
 import com.example.knowledge.NetworkConnectivityMonitor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -20,19 +20,27 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
+sealed interface ReleaseLookupOutcome {
+    data class Available(val release: NumberedUpdateRelease) : ReleaseLookupOutcome
+    data class NotPublished(val reason: String) : ReleaseLookupOutcome
+    data class InvalidRelease(val reason: String) : ReleaseLookupOutcome
+}
+
 /**
- * Coordinates source-change monitoring (GitHub Compare + Commits API), GitHub Actions build status
- * tracking, verified `update-manifest.json` evaluation, streaming ZIP/APK downloads, safe single-APK
- * extraction, cryptographic/signing verification, Android PackageInstaller launching, and
- * post-update health verification.
+ * Coordinates QuizPilot's sequential numbered release updater using public GitHub Releases
+ * (`quizpilot-0`, `quizpilot-1`, `quizpilot-2`, ...).
  *
- * Guarantees:
- * - Tracks installed commit, latest repo source commit, latest built commit, installed versionCode,
- *   and available APK versionCode independently (never compares commit SHA against versionCode).
- * - Never displays "Up to date" when relevant source commits differ from the installed build.
- * - Never offers an update for raw, pending, building, failed, or unverified artifacts.
- * - Never passes a ZIP archive directly to Android's package installer.
- * - Never interrupts active question solving.
+ * Design guarantees:
+ * - Public GitHub Releases API only — zero PATs, zero API keys, zero GitHub secrets.
+ * - Never claims an update from source commits alone; requires a published non-draft release
+ *   containing a valid `.zip` with exactly ONE `.apk`.
+ * - Prevents duplicate simultaneous update checks or downloads via [operationInFlight].
+ * - Verifies ZIP/APK structure, Zip Slip safety, package ID, strictly higher `versionCode`,
+ *   official Android PackageManager signing certificate compatibility (with rotation lineage),
+ *   and optional published SHA-256 checksums.
+ * - Uses Android's official APK installer + FileProvider (never silent install, never raw ZIP).
+ * - Preserves diagnostics on failure; cleans updater temporary files ONLY after next-launch
+ *   confirmation that the new version is running and user data/settings/DB are intact.
  */
 class AppUpdateManager(
     private val context: Context,
@@ -40,27 +48,21 @@ class AppUpdateManager(
     private val inspector: ApkArchiveInspector = AndroidApkArchiveInspector(context),
     private val installedVersionCode: Int = BuildConfig.VERSION_CODE,
     private val installedVersionName: String = BuildConfig.VERSION_NAME,
-    private val installedSourceCommit: String = BuildConfig.SOURCE_COMMIT_SHA
+    private val installedReleaseNumber: Int = BuildConfig.RELEASE_NUMBER
 ) {
 
     private val _uiState = MutableStateFlow(
         UpdateUiState(
+            installedReleaseNumber = installedReleaseNumber,
+            installedDisplayName = UpdateConfig.displayNameForRelease(installedReleaseNumber),
             installedVersionName = installedVersionName,
             installedVersionCode = installedVersionCode,
-            installedSourceCommit = installedSourceCommit,
             autoCheckEnabled = store.autoCheckEnabled,
-            latestSourceCommit = store.latestSourceCommit,
-            latestRelevantCommit = store.lastRelevantCommit,
-            latestBuiltCommit = store.latestBuiltCommit,
-            changedFileCount = store.lastChangedFileCount,
-            changedFilesSummary = store.lastChangedFilesSummary,
             lastCheckAtMillis = store.lastCheckAtMillis,
             postUpdateStatus = store.postUpdateStatus,
             postUpdateMessage = store.postUpdateMessage,
             lastCleanupSummary = store.lastCleanupSummary,
             hasInstallPermission = canRequestPackageInstalls(),
-            githubBuildStatus = store.lastGithubBuildStatus,
-            promptDecisionReason = store.lastPromptDecisionReason,
             installedCertSha256 = ApkVerifier.formatCertsForDisplay(
                 runCatching { inspector.getInstalledSigningCertSha256Set() }.getOrDefault(emptySet())
             )
@@ -68,10 +70,10 @@ class AppUpdateManager(
     )
     val uiState: StateFlow<UpdateUiState> = _uiState.asStateFlow()
 
+    private val operationInFlight = AtomicBoolean(false)
     private val downloadCancelled = AtomicBoolean(false)
-    private var activeDownloadJob: Job? = null
     private var lastManualAttemptMs: Long = 0L
-    private var deferredDialogManifest: UpdateManifest? = null
+    private var deferredDialogRelease: NumberedUpdateRelease? = null
 
     fun setAutoCheckEnabled(enabled: Boolean) {
         store.autoCheckEnabled = enabled
@@ -79,46 +81,138 @@ class AppUpdateManager(
     }
 
     fun refreshInstallPermissionState() {
-        _uiState.value = _uiState.value.copy(hasInstallPermission = canRequestPackageInstalls())
+        val granted = canRequestPackageInstalls()
+        val cur = _uiState.value
+        val nextDl = if (granted && cur.downloadState is UpdateDownloadState.PermissionRequired) {
+            UpdateDownloadState.ReadyToInstall(
+                apkPath = cur.downloadState.apkPath,
+                displayTitle = cur.availableDisplayName.ifBlank {
+                    UpdateConfig.displayNameForRelease(installedReleaseNumber + 1)
+                }
+            )
+        } else {
+            cur.downloadState
+        }
+        _uiState.value = cur.copy(
+            hasInstallPermission = granted,
+            downloadState = nextDl,
+            installationStatus = if (granted && cur.downloadState is UpdateDownloadState.PermissionRequired) {
+                "Install permission granted — tap Install Update."
+            } else {
+                cur.installationStatus
+            }
+        )
+    }
+
+    /**
+     * Called when host Activity resumes (e.g. after returning from Permission Settings or the
+     * Android Package Installer). Detects cancelled installations cleanly while preserving
+     * diagnostic context and already-verified APK files for retry.
+     */
+    fun onHostResumed() {
+        refreshInstallPermissionState()
+        if (store.pendingInstallLaunched && _uiState.value.buildStatus == UpdateBuildStatus.INSTALLING) {
+            store.pendingInstallLaunched = false
+            val reason = "Installation was cancelled or did not complete."
+            _uiState.value = _uiState.value.copy(
+                buildStatus = UpdateBuildStatus.UPDATE_FAILED,
+                statusDetail = "$reason Your verified APK is kept so you can retry installation.",
+                installationStatus = reason,
+                downloadState = UpdateDownloadState.Failed(reason, isInterrupted = false)
+            )
+        }
     }
 
     fun dismissUpdateDialogForLater() {
-        val manifest = _uiState.value.availableManifest ?: deferredDialogManifest
-        if (manifest != null && manifest.commit.isNotBlank()) {
-            store.dismissedCommit = manifest.commit
+        val rel = _uiState.value.availableRelease ?: deferredDialogRelease
+        if (rel != null) {
+            store.dismissedReleaseNumber = rel.releaseNumber
         }
-        deferredDialogManifest = null
+        deferredDialogRelease = null
         _uiState.value = _uiState.value.copy(showUpdateDialog = false)
     }
 
     fun onActiveSolvingStateChanged(isSolving: Boolean) {
-        if (!isSolving && deferredDialogManifest != null) {
-            val manifest = deferredDialogManifest
-            deferredDialogManifest = null
+        if (!isSolving && deferredDialogRelease != null) {
+            val rel = deferredDialogRelease
+            deferredDialogRelease = null
             _uiState.value = _uiState.value.copy(
-                availableManifest = manifest,
+                availableRelease = rel,
+                availableReleaseNumber = rel?.releaseNumber,
+                availableDisplayName = rel?.displayTitle.orEmpty(),
                 showUpdateDialog = true
             )
         }
     }
 
     fun runPostUpdateVerification(healthChecks: PostUpdateHealthChecks) {
+        val hadPending = store.pendingTargetReleaseNumber >= 0 || store.pendingTargetVersionCode > 0 ||
+            (store.lastVerifiedVersionCode > 0 && installedVersionCode != store.lastVerifiedVersionCode) ||
+            (store.lastVerifiedReleaseNumber >= 0 && installedReleaseNumber != store.lastVerifiedReleaseNumber)
+
+        if (hadPending) {
+            _uiState.value = _uiState.value.copy(
+                buildStatus = UpdateBuildStatus.VERIFYING_INSTALLATION,
+                statusDetail = "Verifying newly installed ${UpdateConfig.displayNameForRelease(installedReleaseNumber)}...",
+                installationStatus = "Verifying installed version..."
+            )
+        }
+
         val outcome = PostUpdateVerifier.verifyAndCleanupIfHealthy(
             filesDir = context.filesDir,
             store = store,
+            installedReleaseNumber = installedReleaseNumber,
             installedVersionCode = installedVersionCode,
-            installedSourceCommit = installedSourceCommit,
             healthChecks = healthChecks
         )
-        _uiState.value = _uiState.value.copy(
-            postUpdateStatus = outcome.status,
-            postUpdateMessage = outcome.message,
-            lastCleanupSummary = outcome.cleanupSummary
-        )
+
+        if (hadPending) {
+            when (outcome.status) {
+                PostUpdateVerificationStatus.PASSED -> {
+                    _uiState.value = _uiState.value.copy(
+                        buildStatus = UpdateBuildStatus.CLEANING_UP,
+                        statusDetail = "Cleaning up temporary updater files..."
+                    )
+                    _uiState.value = _uiState.value.copy(
+                        buildStatus = UpdateBuildStatus.UPDATE_COMPLETE,
+                        statusDetail = "${UpdateConfig.displayNameForRelease(installedReleaseNumber)} update complete.",
+                        installationStatus = "Update installed and verified",
+                        postUpdateStatus = outcome.status,
+                        postUpdateMessage = outcome.message,
+                        lastCleanupSummary = outcome.cleanupSummary
+                    )
+                }
+                PostUpdateVerificationStatus.FAILED -> {
+                    _uiState.value = _uiState.value.copy(
+                        buildStatus = UpdateBuildStatus.UPDATE_FAILED,
+                        statusDetail = outcome.message,
+                        installationStatus = "Post-update verification failed",
+                        verificationFailureReason = outcome.message,
+                        postUpdateStatus = outcome.status,
+                        postUpdateMessage = outcome.message,
+                        lastCleanupSummary = outcome.cleanupSummary
+                    )
+                }
+                PostUpdateVerificationStatus.NONE -> {
+                    _uiState.value = _uiState.value.copy(
+                        postUpdateStatus = outcome.status,
+                        postUpdateMessage = outcome.message,
+                        lastCleanupSummary = outcome.cleanupSummary
+                    )
+                }
+            }
+        } else {
+            _uiState.value = _uiState.value.copy(
+                postUpdateStatus = outcome.status,
+                postUpdateMessage = outcome.message,
+                lastCleanupSummary = outcome.cleanupSummary
+            )
+        }
     }
 
     /**
-     * Checks GitHub repository source changes, GitHub Actions run state, and `update-manifest.json`.
+     * Checks GitHub's public Releases API for the sequential next numbered release
+     * (`quizpilot-{installedReleaseNumber + 1}`).
      */
     suspend fun checkForUpdates(
         manual: Boolean,
@@ -126,14 +220,15 @@ class AppUpdateManager(
         isActivelySolving: Boolean = false,
         nowMillis: Long = System.currentTimeMillis()
     ): UpdateUiState = withContext(Dispatchers.IO) {
+        val nextReleaseNum = installedReleaseNumber + 1
+        val nextDisplayName = UpdateConfig.displayNameForRelease(nextReleaseNum)
+
         if (offlineOnlyMode) {
-            val reason = "Offline mode is enabled; no network update check was performed."
-            store.lastPromptDecisionReason = reason
             val next = _uiState.value.copy(
                 isChecking = false,
-                buildStatus = UpdateBuildStatus.OFFLINE_SKIPPED,
-                statusDetail = "Offline mode active. Switch to Online mode to check for updates.",
-                promptDecisionReason = reason
+                hasCheckedAtLeastOnce = true,
+                buildStatus = UpdateBuildStatus.UPDATE_FAILED,
+                statusDetail = "Offline mode active. Switch to Online mode to check for updates."
             )
             _uiState.value = next
             return@withContext next
@@ -146,606 +241,461 @@ class AppUpdateManager(
                 return@withContext _uiState.value
             }
         } else {
-            if (nowMillis - lastManualAttemptMs < UpdateConfig.MANUAL_DEBOUNCE_MS && _uiState.value.isChecking) {
+            if (nowMillis - lastManualAttemptMs < UpdateConfig.MANUAL_DEBOUNCE_MS && _uiState.value.isOperationInFlight) {
                 return@withContext _uiState.value
             }
             lastManualAttemptMs = nowMillis
         }
 
-        if (!NetworkConnectivityMonitor.isConnected(context)) {
-            val cached = store.loadCachedManifest()
-            val detail = if (cached != null) {
-                "Device is offline. Showing cached status from last successful check."
-            } else {
-                "No internet connection. Cannot check for updates right now."
-            }
-            val reason = "Device is offline; update prompt skipped."
-            store.lastPromptDecisionReason = reason
-            val next = _uiState.value.copy(
-                isChecking = false,
-                buildStatus = UpdateBuildStatus.OFFLINE_SKIPPED,
-                statusDetail = detail,
-                lastCheckAtMillis = store.lastCheckAtMillis,
-                promptDecisionReason = reason
-            )
-            _uiState.value = next
-            return@withContext next
+        if (!operationInFlight.compareAndSet(false, true)) {
+            return@withContext _uiState.value
         }
 
-        _uiState.value = _uiState.value.copy(
-            isChecking = true,
-            statusDetail = "Checking GitHub source changes, Actions build status & manifest..."
-        )
-
-        // 1. Monitor relevant source changes (Compare API preferred, Commits API fallback)
-        val sourceReport = fetchRelevantSourceChanges()
-        if (sourceReport != null) {
-            store.latestSourceCommit = sourceReport.latestCommitSha
-            if (sourceReport.latestRelevantCommitSha.isNotBlank()) {
-                store.lastRelevantCommit = sourceReport.latestRelevantCommitSha
-            }
-            store.lastChangedFileCount = sourceReport.changedFileCount
-            store.lastChangedFilesSummary = sourceReport.summary
-        }
-
-        // 2. Inspect GitHub Actions workflow run status (real running/failed/success state)
-        val targetCommitForActions = sourceReport?.latestRelevantCommitSha?.ifBlank { sourceReport.latestCommitSha }
-            ?: sourceReport?.latestCommitSha.orEmpty()
-        val actionsRun = fetchLatestActionsRun(targetCommitForActions)
-        val ghStatusLabel = actionsRun?.displayLabel ?: "Unavailable"
-        store.lastGithubBuildStatus = ghStatusLabel
-
-        // 3. Fetch explicit machine-readable build manifest (`update-manifest.json`)
-        val manifestResult = fetchUpdateManifest()
-        if (manifestResult == null) {
-            // Even when manifest is unavailable, report real source changes or build state accurately
-            val hasSourceChange = sourceReport != null &&
-                !sourceReport.ignoredOnly &&
-                (sourceReport.latestRelevantCommitSha.isNotBlank() &&
-                    !commitsMatch(sourceReport.latestRelevantCommitSha, installedSourceCommit))
-            val status = when {
-                actionsRun?.isRunning == true -> UpdateBuildStatus.BUILDING
-                actionsRun?.isCompletedFailure == true -> UpdateBuildStatus.BUILD_FAILED
-                hasSourceChange -> UpdateBuildStatus.SOURCE_CHANGES_DETECTED
-                else -> UpdateBuildStatus.ERROR
-            }
-            val detail = when (status) {
-                UpdateBuildStatus.BUILDING -> "Source changes detected and GitHub Actions build is running (manifest not published yet)."
-                UpdateBuildStatus.BUILD_FAILED -> "GitHub Actions build failed${if (actionsRun?.errorSummary?.isNotBlank() == true) ": ${actionsRun.errorSummary}" else "."} Update manifest could not be fetched."
-                UpdateBuildStatus.SOURCE_CHANGES_DETECTED -> "Source changes detected — waiting for build. (update-manifest.json unavailable.)"
-                else -> "Could not fetch update-manifest.json from GitHub."
-            }
-            val reason = "Manifest unavailable; update prompt suppressed until a verified manifest is published."
-            store.lastPromptDecisionReason = reason
-            val next = _uiState.value.copy(
-                isChecking = false,
-                buildStatus = status,
-                statusDetail = detail,
-                latestSourceCommit = sourceReport?.latestCommitSha.orEmpty().ifBlank { store.latestSourceCommit },
-                latestRelevantCommit = sourceReport?.latestRelevantCommitSha.orEmpty().ifBlank { store.lastRelevantCommit },
-                changedFileCount = sourceReport?.changedFileCount ?: store.lastChangedFileCount,
-                changedFilesSummary = sourceReport?.summary.orEmpty().ifBlank { store.lastChangedFilesSummary },
-                githubBuildStatus = ghStatusLabel,
-                manifestStatus = "Unavailable",
-                apkAvailable = false,
-                promptDecisionReason = reason,
-                buildErrorDetail = actionsRun?.errorSummary.orEmpty(),
-                buildRunUrl = actionsRun?.htmlUrl.orEmpty()
-            )
-            _uiState.value = next
-            return@withContext next
-        }
-
-        store.lastCheckAtMillis = nowMillis
-        store.latestBuiltCommit = manifestResult.commit
-        store.saveCachedManifest(manifestResult)
-
-        val evaluation = evaluateManifestReadiness(
-            manifest = manifestResult,
-            sourceReport = sourceReport,
-            actionsRun = actionsRun,
-            installedVersionCode = installedVersionCode,
-            installedSourceCommit = installedSourceCommit
-        )
-
-        val isUpdateAvailable = evaluation.buildStatus == UpdateBuildStatus.UPDATE_AVAILABLE
-        val dismissedForCommit = !manual && commitsMatch(store.dismissedCommit, manifestResult.commit)
-        val shouldShowDialog = isUpdateAvailable && !dismissedForCommit
-        val showNow = shouldShowDialog && !isActivelySolving
-        if (shouldShowDialog && isActivelySolving) {
-            deferredDialogManifest = manifestResult
-        }
-
-        val finalPromptReason = when {
-            showNow -> evaluation.promptReason
-            shouldShowDialog && isActivelySolving -> "${evaluation.promptReason} Dialog deferred until active question solving finishes."
-            isUpdateAvailable && dismissedForCommit -> "${evaluation.promptReason} Prompt hidden because you tapped Later for this commit."
-            else -> evaluation.promptReason
-        }
-        store.lastPromptDecisionReason = finalPromptReason
-
-        // Preserve live source commit & changed files without letting a stale manifest overwrite them
-        val resolvedLatestSourceCommit = sourceReport?.latestCommitSha?.ifBlank {
-            sourceReport.latestRelevantCommitSha
-        } ?: store.latestSourceCommit
-        val resolvedLatestRelevantCommit = when {
-            sourceReport?.latestRelevantCommitSha?.isNotBlank() == true -> sourceReport.latestRelevantCommitSha
-            sourceReport?.ignoredOnly == true -> manifestResult.commit
-            sourceReport?.latestCommitSha?.isNotBlank() == true -> sourceReport.latestCommitSha
-            else -> manifestResult.commit
-        }
-        val sourceDiffersFromManifest = resolvedLatestRelevantCommit.isNotBlank() &&
-            manifestResult.commit.isNotBlank() &&
-            !commitsMatch(resolvedLatestRelevantCommit, manifestResult.commit)
-        val resolvedChangedFileCount = when {
-            sourceDiffersFromManifest && sourceReport != null -> sourceReport.changedFileCount
-            sourceReport != null && sourceReport.changedFileCount > 0 -> sourceReport.changedFileCount
-            manifestResult.changedFileCount > 0 -> manifestResult.changedFileCount
-            else -> 0
-        }
-        val resolvedChangedSummary = when {
-            sourceDiffersFromManifest && sourceReport != null && sourceReport.summary.isNotBlank() -> sourceReport.summary
-            sourceReport?.ignoredOnly == true -> sourceReport.summary
-            sourceReport?.summary?.isNotBlank() == true && !sourceReport.summary.startsWith("No relevant") -> sourceReport.summary
-            manifestResult.changedFilesSummary.isNotBlank() -> manifestResult.changedFilesSummary
-            else -> store.lastChangedFilesSummary
-        }
-
-        val apkDeclaredAvailable = isUpdateAvailable || (manifestResult.isReady && manifestResult.resolvedArtifactUrl.isNotBlank())
-        val artifactFormatLabel = when {
-            manifestResult.isZipArtifact -> "ZIP (single APK)"
-            manifestResult.isLegacyApkArtifact -> "APK (direct)"
-            manifestResult.artifactFormat.isBlank() -> "Unknown"
-            else -> manifestResult.artifactFormat.uppercase()
-        }
-
-        val installedCertSet = runCatching {
-            ApkVerifier.normalizeSet(
-                inspector.getInstalledSigningCertSha256Set() + inspector.getInstalledSigningHistorySha256Set()
-            )
-        }.getOrDefault(emptySet())
-        val installedCertDisplay = ApkVerifier.formatCertsForDisplay(
-            runCatching { inspector.getInstalledSigningCertSha256Set() }.getOrDefault(emptySet())
-        )
-        val manifestCertNorm = ApkVerifier.normalizeHex(manifestResult.signingCertificate)
-        val expectedCertDisplay = manifestCertNorm.ifBlank { installedCertDisplay }
-        val preCheckCertMatch: Boolean? = if (manifestCertNorm.isNotBlank() && installedCertSet.isNotEmpty() && SourceChangeFilter.isValidSha256Hex(manifestCertNorm)) {
-            ApkVerifier.matchesAnyConstantTime(manifestCertNorm, installedCertSet)
-        } else {
-            null
-        }
-        val signingStatusText = when {
-            preCheckCertMatch == false -> "WARNING: Manifest cert mismatches installed app"
-            preCheckCertMatch == true -> "Manifest cert matches installed app (APK pending)"
-            manifestCertNorm.isNotBlank() -> "Manifest cert pinned (APK pending)"
-            else -> "Verified against installed app on download"
-        }
-        val preCheckFailureText = if (preCheckCertMatch == false) {
-            "Published update cert (${ApkVerifier.shortFingerprint(manifestCertNorm)}) differs from installed app (${ApkVerifier.shortFingerprint(installedCertSet.first())}). Android requires matching signing keys to update without uninstalling."
-        } else {
-            ""
-        }
-
-        val next = _uiState.value.copy(
-            isChecking = false,
-            buildStatus = evaluation.buildStatus,
-            statusDetail = evaluation.detail,
-            latestSourceCommit = resolvedLatestSourceCommit,
-            latestRelevantCommit = resolvedLatestRelevantCommit,
-            latestBuiltCommit = manifestResult.commit,
-            changedFileCount = resolvedChangedFileCount,
-            changedFilesSummary = resolvedChangedSummary,
-            lastCheckAtMillis = nowMillis,
-            availableManifest = if (isUpdateAvailable) manifestResult else null,
-            showUpdateDialog = showNow,
-            hasInstallPermission = canRequestPackageInstalls(),
-            githubBuildStatus = ghStatusLabel,
-            manifestStatus = manifestResult.status.ifBlank { "empty" },
-            artifactFormat = artifactFormatLabel,
-            apkAvailable = apkDeclaredAvailable,
-            availableVersionCode = if (manifestResult.versionCode > 0) manifestResult.versionCode else null,
-            checksumVerificationStatus = if (evaluation.manifestChecksumValid) "Manifest checksum valid (download pending)" else "Invalid / missing",
-            signingVerificationStatus = signingStatusText,
-            promptDecisionReason = finalPromptReason,
-            buildErrorDetail = actionsRun?.errorSummary.orEmpty(),
-            buildRunUrl = actionsRun?.htmlUrl.orEmpty(),
-            installedCertSha256 = installedCertDisplay,
-            expectedCertSha256 = expectedCertDisplay,
-            certificateMatches = preCheckCertMatch,
-            verificationFailureReason = preCheckFailureText
-        )
-        _uiState.value = next
-        next
-    }
-
-    internal data class ManifestEvaluation(
-        val buildStatus: UpdateBuildStatus,
-        val detail: String,
-        val promptReason: String,
-        val manifestChecksumValid: Boolean = false
-    )
-
-    internal fun evaluateManifestReadiness(
-        manifest: UpdateManifest,
-        sourceReport: SourceChangeReport?,
-        actionsRun: GitHubActionsRunStatus? = null,
-        installedVersionCode: Int,
-        installedSourceCommit: String
-    ): ManifestEvaluation {
-        val latestRepoSha = sourceReport?.latestCommitSha.orEmpty()
-        val latestRelevantSha = sourceReport?.latestRelevantCommitSha.orEmpty()
-        val hasTrackedInstalledCommit = installedSourceCommit.isNotBlank() &&
-            !installedSourceCommit.equals("local-dev", ignoreCase = true)
-
-        val relevantCommitDiffersFromInstalled = sourceReport != null &&
-            !sourceReport.ignoredOnly &&
-            latestRelevantSha.isNotBlank() &&
-            (!hasTrackedInstalledCommit || !commitsMatch(latestRelevantSha, installedSourceCommit))
-
-        val relevantCommitDiffersFromManifest = sourceReport != null &&
-            !sourceReport.ignoredOnly &&
-            latestRelevantSha.isNotBlank() &&
-            manifest.commit.isNotBlank() &&
-            !commitsMatch(latestRelevantSha, manifest.commit)
-
-        val headCommitUninspectedDiffersFromInstalled = sourceReport != null &&
-            !sourceReport.detailsComplete &&
-            !sourceReport.ignoredOnly &&
-            latestRepoSha.isNotBlank() &&
-            hasTrackedInstalledCommit &&
-            !commitsMatch(latestRepoSha, installedSourceCommit)
-
-        val targetCommit = latestRelevantSha.ifBlank { latestRepoSha }
-        val runMatchesTarget = actionsRun != null &&
-            targetCommit.isNotBlank() &&
-            commitsMatch(actionsRun.headSha, targetCommit)
-        val runMatchesManifest = actionsRun != null &&
-            manifest.commit.isNotBlank() &&
-            commitsMatch(actionsRun.headSha, manifest.commit)
-
-        val sameManifestCommit = hasTrackedInstalledCommit &&
-            commitsMatch(manifest.commit, installedSourceCommit)
-        val manifestIsStrictlyNewer = !sameManifestCommit && manifest.versionCode > installedVersionCode
-
-        // 1. Live GitHub Actions build state for the target commit takes priority over stale manifests
-        if (actionsRun != null && actionsRun.isRunning && (runMatchesTarget || !manifestIsStrictlyNewer)) {
-            val shaLabel = actionsRun.headSha.take(12).ifBlank { targetCommit.take(12) }
-            return ManifestEvaluation(
-                buildStatus = UpdateBuildStatus.BUILDING,
-                detail = "Build in progress for commit $shaLabel. No update will be offered until verification completes.",
-                promptReason = "No prompt: GitHub Actions build is currently ${actionsRun.status} for $shaLabel."
-            )
-        }
-        if (actionsRun != null && actionsRun.isCompletedFailure && (runMatchesTarget || runMatchesManifest) && !manifestIsStrictlyNewer) {
-            val errSuffix = if (actionsRun.errorSummary.isNotBlank()) " — ${actionsRun.errorSummary}" else ""
-            return ManifestEvaluation(
-                buildStatus = UpdateBuildStatus.BUILD_FAILED,
-                detail = "Latest build failed (${actionsRun.conclusion})$errSuffix. Update blocked until a verified build succeeds.",
-                promptReason = "No prompt: GitHub Actions build failed (${actionsRun.conclusion}) for ${actionsRun.headSha.take(12)}."
-            )
-        }
-
-        // 2. Explicit manifest non-ready states
-        if (manifest.isBuilding) {
-            return ManifestEvaluation(
-                buildStatus = UpdateBuildStatus.BUILDING,
-                detail = "Source changes detected, and the signed APK build is still running.",
-                promptReason = "No prompt: manifest status is \"${manifest.status}\"."
-            )
-        }
-        if (manifest.isFailed) {
-            return ManifestEvaluation(
-                buildStatus = UpdateBuildStatus.BUILD_FAILED,
-                detail = "The latest build failed. No update will be offered until a verified build passes.",
-                promptReason = "No prompt: manifest reports failed build status."
-            )
-        }
-        if (manifest.isIncomplete) {
-            return ManifestEvaluation(
-                buildStatus = UpdateBuildStatus.INCOMPLETE,
-                detail = "Latest build artifacts are incomplete. Waiting for a verified release.",
-                promptReason = "No prompt: manifest reports incomplete build artifacts."
-            )
-        }
-        if (manifest.isNotPublished) {
-            return if (relevantCommitDiffersFromInstalled || headCommitUninspectedDiffersFromInstalled) {
-                val sha = targetCommit.take(12)
-                ManifestEvaluation(
-                    buildStatus = UpdateBuildStatus.SOURCE_CHANGES_DETECTED,
-                    detail = "Source changes detected — waiting for build. (Commit $sha has no published APK yet.)",
-                    promptReason = "No prompt: source commit $sha differs from installed ${installedSourceCommit.take(12)}, but no build has been published."
+        try {
+            if (!NetworkConnectivityMonitor.isConnected(context)) {
+                val next = _uiState.value.copy(
+                    isChecking = false,
+                    isOperationInFlight = false,
+                    hasCheckedAtLeastOnce = true,
+                    buildStatus = UpdateBuildStatus.UPDATE_FAILED,
+                    statusDetail = "No internet connection. Cannot check GitHub Releases right now."
                 )
-            } else {
-                ManifestEvaluation(
-                    buildStatus = UpdateBuildStatus.NOT_PUBLISHED,
-                    detail = "No verified update APK has been published yet.",
-                    promptReason = "No prompt: no published update manifest exists."
+                _uiState.value = next
+                return@withContext next
+            }
+
+            _uiState.value = _uiState.value.copy(
+                isChecking = true,
+                isOperationInFlight = true,
+                hasCheckedAtLeastOnce = true,
+                buildStatus = UpdateBuildStatus.CHECKING,
+                statusDetail = "Checking GitHub for $nextDisplayName..."
+            )
+
+            val apiUrl = UpdateConfig.releaseApiUrlFor(nextReleaseNum)
+            if (!SourceChangeFilter.isTrustedHttpsUrl(apiUrl)) {
+                val failState = _uiState.value.copy(
+                    isChecking = false,
+                    isOperationInFlight = false,
+                    buildStatus = UpdateBuildStatus.UPDATE_FAILED,
+                    statusDetail = "Untrusted release API host."
                 )
+                _uiState.value = failState
+                return@withContext failState
+            }
+
+            val resp = HttpClientGateway.get(
+                url = apiUrl,
+                headers = mapOf("Accept" to "application/vnd.github+json"),
+                connectTimeoutMs = 5000,
+                readTimeoutMs = 7000
+            )
+
+            store.lastCheckAtMillis = nowMillis
+
+            when {
+                resp.statusCode == 404 -> {
+                    val upToDate = _uiState.value.copy(
+                        isChecking = false,
+                        isOperationInFlight = false,
+                        lastCheckAtMillis = nowMillis,
+                        availableReleaseNumber = null,
+                        availableDisplayName = "",
+                        availableRelease = null,
+                        availableVersionCode = null,
+                        showUpdateDialog = false,
+                        buildStatus = UpdateBuildStatus.UP_TO_DATE,
+                        statusDetail = "You are using the latest version.",
+                        checksumVerificationStatus = "Not checked",
+                        verificationFailureReason = ""
+                    )
+                    _uiState.value = upToDate
+                    return@withContext upToDate
+                }
+                resp.statusCode == 403 || resp.statusCode == 429 -> {
+                    val rateLimited = _uiState.value.copy(
+                        isChecking = false,
+                        isOperationInFlight = false,
+                        lastCheckAtMillis = nowMillis,
+                        buildStatus = UpdateBuildStatus.UPDATE_FAILED,
+                        statusDetail = "GitHub rate limit reached (HTTP ${resp.statusCode}). Please wait a few minutes and try again."
+                    )
+                    _uiState.value = rateLimited
+                    return@withContext rateLimited
+                }
+                resp.statusCode == 0 -> {
+                    val netErr = _uiState.value.copy(
+                        isChecking = false,
+                        isOperationInFlight = false,
+                        buildStatus = UpdateBuildStatus.UPDATE_FAILED,
+                        statusDetail = resp.errorMessage?.takeIf { it.isNotBlank() }
+                            ?: "Could not reach GitHub Releases. Check your internet connection."
+                    )
+                    _uiState.value = netErr
+                    return@withContext netErr
+                }
+                resp.statusCode !in 200..299 -> {
+                    val httpErr = _uiState.value.copy(
+                        isChecking = false,
+                        isOperationInFlight = false,
+                        lastCheckAtMillis = nowMillis,
+                        buildStatus = UpdateBuildStatus.UPDATE_FAILED,
+                        statusDetail = "GitHub Releases returned HTTP ${resp.statusCode}."
+                    )
+                    _uiState.value = httpErr
+                    return@withContext httpErr
+                }
+            }
+
+            when (val parsed = parsePublicReleaseJson(resp.body, nextReleaseNum)) {
+                is ReleaseLookupOutcome.NotPublished -> {
+                    val upToDate = _uiState.value.copy(
+                        isChecking = false,
+                        isOperationInFlight = false,
+                        lastCheckAtMillis = nowMillis,
+                        availableReleaseNumber = null,
+                        availableDisplayName = "",
+                        availableRelease = null,
+                        availableVersionCode = null,
+                        showUpdateDialog = false,
+                        buildStatus = UpdateBuildStatus.UP_TO_DATE,
+                        statusDetail = "You are using the latest version."
+                    )
+                    _uiState.value = upToDate
+                    upToDate
+                }
+                is ReleaseLookupOutcome.InvalidRelease -> {
+                    val failed = _uiState.value.copy(
+                        isChecking = false,
+                        isOperationInFlight = false,
+                        lastCheckAtMillis = nowMillis,
+                        availableRelease = null,
+                        showUpdateDialog = false,
+                        buildStatus = UpdateBuildStatus.UPDATE_FAILED,
+                        statusDetail = parsed.reason,
+                        verificationFailureReason = parsed.reason
+                    )
+                    _uiState.value = failed
+                    failed
+                }
+                is ReleaseLookupOutcome.Available -> {
+                    val rel = parsed.release
+                    if (rel.releaseNumber <= installedReleaseNumber) {
+                        val upToDate = _uiState.value.copy(
+                            isChecking = false,
+                            isOperationInFlight = false,
+                            lastCheckAtMillis = nowMillis,
+                            availableRelease = null,
+                            showUpdateDialog = false,
+                            buildStatus = UpdateBuildStatus.UP_TO_DATE,
+                            statusDetail = "You are using the latest version."
+                        )
+                        _uiState.value = upToDate
+                        return@withContext upToDate
+                    }
+                    if (rel.expectedVersionCode > 0 && rel.expectedVersionCode <= installedVersionCode) {
+                        val olderErr = _uiState.value.copy(
+                            isChecking = false,
+                            isOperationInFlight = false,
+                            lastCheckAtMillis = nowMillis,
+                            availableRelease = null,
+                            showUpdateDialog = false,
+                            buildStatus = UpdateBuildStatus.UPDATE_FAILED,
+                            statusDetail = "${rel.displayTitle} declares versionCode ${rel.expectedVersionCode}, which is not newer than installed $installedVersionCode."
+                        )
+                        _uiState.value = olderErr
+                        return@withContext olderErr
+                    }
+
+                    store.saveCachedRelease(rel)
+                    val dismissedForRelease = !manual && store.dismissedReleaseNumber == rel.releaseNumber
+                    val shouldShowDialog = !dismissedForRelease
+                    val showNow = shouldShowDialog && !isActivelySolving
+                    if (shouldShowDialog && isActivelySolving) {
+                        deferredDialogRelease = rel
+                    }
+
+                    val hasChecksum = rel.publishedZipSha256.isNotBlank() || rel.publishedApkSha256.isNotBlank()
+                    val availState = _uiState.value.copy(
+                        isChecking = false,
+                        isOperationInFlight = false,
+                        lastCheckAtMillis = nowMillis,
+                        availableReleaseNumber = rel.releaseNumber,
+                        availableDisplayName = rel.displayTitle,
+                        availableRelease = rel,
+                        availableVersionCode = rel.expectedVersionCode.takeIf { it > 0 },
+                        showUpdateDialog = showNow,
+                        hasInstallPermission = canRequestPackageInstalls(),
+                        buildStatus = UpdateBuildStatus.UPDATE_AVAILABLE,
+                        statusDetail = "${rel.displayTitle} is available. Would you like to update?",
+                        extractionStatus = "Pending ZIP download",
+                        verificationStatus = "Pending download",
+                        installationStatus = "Waiting for user approval",
+                        checksumVerificationStatus = if (hasChecksum) {
+                            "Checksum published (will verify on download)"
+                        } else {
+                            "No checksum published (signing cert verification enforced)"
+                        },
+                        signingVerificationStatus = "Will verify against installed app certificate",
+                        verificationFailureReason = ""
+                    )
+                    _uiState.value = availState
+                    availState
+                }
+            }
+        } finally {
+            operationInFlight.set(false)
+            if (_uiState.value.isOperationInFlight || _uiState.value.isChecking) {
+                _uiState.value = _uiState.value.copy(isChecking = false, isOperationInFlight = false)
             }
         }
-        if (!manifest.isReady) {
-            return ManifestEvaluation(
-                buildStatus = UpdateBuildStatus.INCOMPLETE,
-                detail = "Update manifest status \"${manifest.status}\" is not ready for installation.",
-                promptReason = "No prompt: manifest status \"${manifest.status}\" is not \"ready\"."
-            )
-        }
-
-        // 3. Manifest says ready — validate required fields strictly
-        if (manifest.commit.isBlank() || manifest.buildTimestamp.isBlank()) {
-            return ManifestEvaluation(
-                buildStatus = UpdateBuildStatus.INCOMPLETE,
-                detail = "Update manifest is missing commit SHA or build timestamp.",
-                promptReason = "No prompt: manifest is missing commit SHA or buildTimestamp."
-            )
-        }
-        if (!manifest.hasValidFormat) {
-            return ManifestEvaluation(
-                buildStatus = UpdateBuildStatus.INCOMPLETE,
-                detail = "Update manifest declares unsupported artifactFormat \"${manifest.artifactFormat}\".",
-                promptReason = "No prompt: unsupported artifactFormat \"${manifest.artifactFormat}\"."
-            )
-        }
-        val artifactUrl = manifest.resolvedArtifactUrl
-        if (!SourceChangeFilter.isTrustedHttpsUrl(artifactUrl)) {
-            return ManifestEvaluation(
-                buildStatus = UpdateBuildStatus.ERROR,
-                detail = "Update blocked: artifact URL is not an HTTPS address on a trusted GitHub host.",
-                promptReason = "No prompt: artifact URL failed trusted HTTPS allowlist."
-            )
-        }
-        if (manifest.isZipArtifact) {
-            if (!SourceChangeFilter.isValidSha256Hex(manifest.zipSha256)) {
-                return ManifestEvaluation(
-                    buildStatus = UpdateBuildStatus.INCOMPLETE,
-                    detail = "ZIP update manifest is missing a valid zipSha256 checksum.",
-                    promptReason = "No prompt: missing or invalid zipSha256 for ZIP artifact."
-                )
-            }
-            if (!SourceChangeFilter.isValidSha256Hex(manifest.resolvedApkSha256)) {
-                return ManifestEvaluation(
-                    buildStatus = UpdateBuildStatus.INCOMPLETE,
-                    detail = "ZIP update manifest is missing a valid apkSha256 checksum.",
-                    promptReason = "No prompt: missing or invalid apkSha256 for extracted APK."
-                )
-            }
-        } else if (!SourceChangeFilter.isValidSha256Hex(manifest.resolvedApkSha256)) {
-            return ManifestEvaluation(
-                buildStatus = UpdateBuildStatus.INCOMPLETE,
-                detail = "Update manifest is missing a valid SHA-256 checksum.",
-                promptReason = "No prompt: missing or invalid APK SHA-256 checksum."
-            )
-        }
-
-        // 4. Verified newer APK exists?
-        if (manifestIsStrictlyNewer) {
-            return ManifestEvaluation(
-                buildStatus = UpdateBuildStatus.UPDATE_AVAILABLE,
-                detail = "Update available: v${manifest.versionName} (${manifest.shortCommit}) is ready to download.",
-                promptReason = "Update prompt shown: verified build v${manifest.versionName} (versionCode ${manifest.versionCode}, commit ${manifest.shortCommit}) is newer than installed v$installedVersionName (versionCode $installedVersionCode, commit ${installedSourceCommit.take(12)}).",
-                manifestChecksumValid = true
-            )
-        }
-
-        // 5. Installed matches or exceeds manifest — NEVER show "Up to date" if newer relevant source commits exist!
-        if (relevantCommitDiffersFromManifest || relevantCommitDiffersFromInstalled || headCommitUninspectedDiffersFromInstalled) {
-            val pendingSha = latestRelevantSha.ifBlank { latestRepoSha }.take(12)
-            val fileCount = sourceReport.changedFileCount
-            val countSuffix = if (fileCount > 0) " ($fileCount changed files)" else ""
-            val buildNote = if (!sourceReport.detailsComplete) {
-                " Commit diff details could not be inspected; waiting for build confirmation."
-            } else {
-                ""
-            }
-            return ManifestEvaluation(
-                buildStatus = UpdateBuildStatus.SOURCE_CHANGES_DETECTED,
-                detail = "Source changes detected — waiting for build. Latest commit $pendingSha$countSuffix has no newer verified APK yet.$buildNote",
-                promptReason = "No prompt: source commit $pendingSha differs from installed commit ${installedSourceCommit.take(12)} and built manifest commit ${manifest.shortCommit}, but no newer completed APK (versionCode > $installedVersionCode) is published yet.",
-                manifestChecksumValid = true
-            )
-        }
-
-        val docNote = if (sourceReport?.ignoredOnly == true) " (Documentation-only changes ignored.)" else ""
-        return ManifestEvaluation(
-            buildStatus = UpdateBuildStatus.UP_TO_DATE,
-            detail = "QuizPilot v$installedVersionName is up to date.$docNote",
-            promptReason = "No prompt: installed v$installedVersionName ($installedVersionCode, ${installedSourceCommit.take(12)}) matches the latest relevant source and verified build.$docNote",
-            manifestChecksumValid = true
-        )
     }
 
     fun cancelDownload() {
         downloadCancelled.set(true)
-        activeDownloadJob?.cancel()
+        val hasRel = _uiState.value.availableRelease != null
         _uiState.value = _uiState.value.copy(
-            buildStatus = if (_uiState.value.availableManifest != null) UpdateBuildStatus.UPDATE_AVAILABLE else _uiState.value.buildStatus,
+            isOperationInFlight = false,
+            buildStatus = if (hasRel) UpdateBuildStatus.UPDATE_AVAILABLE else UpdateBuildStatus.UPDATE_FAILED,
+            statusDetail = "Download cancelled.",
             downloadState = UpdateDownloadState.Cancelled
         )
     }
 
     /**
-     * Full end-to-end download, ZIP checksum verification, safe single-APK extraction,
-     * APK integrity/signature verification, and installer readiness pipeline.
+     * Full end-to-end update pipeline:
+     * 1. Prevent duplicate simultaneous downloads via [operationInFlight].
+     * 2. Download single-APK ZIP archive with progress into `filesDir/updates/`.
+     * 3. Verify ZIP archive validity + optional published ZIP SHA-256.
+     * 4. Extract safely (Zip Slip guard + exact 1 APK count enforcement).
+     * 5. Verify APK structure, package ID, newer `versionCode`, installed signing certificate
+     *    compatibility (with rotation lineage), and optional published APK SHA-256.
+     * 6. Surface `INSTALL_READY` ("Update ready to install") or `UPDATE_FAILED` with exact reason.
      */
-    suspend fun downloadAndVerifyUpdate(manifest: UpdateManifest): UpdateDownloadState = withContext(Dispatchers.IO) {
-        if (!manifest.isReady) {
-            val fail = UpdateDownloadState.Failed("Update is not marked ready in the build manifest.")
-            _uiState.value = _uiState.value.copy(buildStatus = UpdateBuildStatus.INCOMPLETE, downloadState = fail)
+    suspend fun downloadAndVerifyUpdate(release: NumberedUpdateRelease): UpdateDownloadState = withContext(Dispatchers.IO) {
+        if (!SourceChangeFilter.isTrustedHttpsUrl(release.zipDownloadUrl)) {
+            val fail = UpdateDownloadState.Failed("Blocked: release download URL is not a trusted HTTPS GitHub URL.")
+            _uiState.value = _uiState.value.copy(
+                buildStatus = UpdateBuildStatus.UPDATE_FAILED,
+                statusDetail = fail.reason,
+                downloadState = fail,
+                verificationFailureReason = fail.reason
+            )
             return@withContext fail
         }
-        downloadCancelled.set(false)
-        val isZip = manifest.isZipArtifact
-        _uiState.value = _uiState.value.copy(
-            showUpdateDialog = false,
-            buildStatus = UpdateBuildStatus.DOWNLOADING,
-            downloadState = UpdateDownloadState.Downloading(0L, -1L, 0f)
-        )
 
-        val dlOutcome = UpdateDownloader.downloadArtifact(
-            url = manifest.resolvedArtifactUrl,
-            filesDir = context.filesDir,
-            isZipArchive = isZip,
-            cancelled = downloadCancelled,
-            onProgress = { done, total ->
-                val frac = if (total > 0L) (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
-                _uiState.value = _uiState.value.copy(
-                    downloadState = UpdateDownloadState.Downloading(done, total, frac)
-                )
-            }
-        )
-
-        val downloadedFile: File = when (dlOutcome) {
-            is DownloadOutcome.Cancelled -> {
-                val state = UpdateDownloadState.Cancelled
-                _uiState.value = _uiState.value.copy(
-                    buildStatus = UpdateBuildStatus.UPDATE_AVAILABLE,
-                    downloadState = state
-                )
-                return@withContext state
-            }
-            is DownloadOutcome.Failure -> {
-                val state = UpdateDownloadState.Failed(dlOutcome.reason, isInterrupted = dlOutcome.isInterrupted)
-                _uiState.value = _uiState.value.copy(
-                    buildStatus = UpdateBuildStatus.ERROR,
-                    downloadState = state,
-                    promptDecisionReason = dlOutcome.reason
-                )
-                return@withContext state
-            }
-            is DownloadOutcome.Success -> dlOutcome.file
+        if (!operationInFlight.compareAndSet(false, true)) {
+            return@withContext _uiState.value.downloadState
         }
 
-        var apkWasExtracted = !isZip
-        val apkToVerify: File = if (isZip) {
-            // Verify ZIP SHA-256 before extracting anything
+        try {
+            downloadCancelled.set(false)
+            store.pendingInstallLaunched = false
+            _uiState.value = _uiState.value.copy(
+                showUpdateDialog = false,
+                isOperationInFlight = true,
+                buildStatus = UpdateBuildStatus.DOWNLOADING,
+                statusDetail = "Downloading ${release.displayTitle} (${release.zipAssetName})...",
+                extractionStatus = "Waiting for download",
+                verificationStatus = "Waiting for extraction",
+                installationStatus = "Pending verification",
+                verificationFailureReason = "",
+                downloadState = UpdateDownloadState.Downloading(0L, release.zipSizeBytes, 0f)
+            )
+
+            val dlOutcome = UpdateDownloader.downloadArtifact(
+                url = release.zipDownloadUrl,
+                filesDir = context.filesDir,
+                isZipArchive = true,
+                cancelled = downloadCancelled,
+                onProgress = { done, total ->
+                    val resolvedTotal = if (total > 0L) total else release.zipSizeBytes
+                    val frac = if (resolvedTotal > 0L) (done.toFloat() / resolvedTotal.toFloat()).coerceIn(0f, 1f) else 0f
+                    _uiState.value = _uiState.value.copy(
+                        downloadState = UpdateDownloadState.Downloading(done, resolvedTotal, frac)
+                    )
+                }
+            )
+
+            val downloadedZip: File = when (dlOutcome) {
+                is DownloadOutcome.Cancelled -> {
+                    val state = UpdateDownloadState.Cancelled
+                    _uiState.value = _uiState.value.copy(
+                        isOperationInFlight = false,
+                        buildStatus = UpdateBuildStatus.UPDATE_AVAILABLE,
+                        statusDetail = "${release.displayTitle} is available. Would you like to update?",
+                        downloadState = state
+                    )
+                    return@withContext state
+                }
+                is DownloadOutcome.Failure -> {
+                    val state = UpdateDownloadState.Failed(dlOutcome.reason, isInterrupted = dlOutcome.isInterrupted)
+                    _uiState.value = _uiState.value.copy(
+                        isOperationInFlight = false,
+                        buildStatus = UpdateBuildStatus.UPDATE_FAILED,
+                        statusDetail = dlOutcome.reason,
+                        downloadState = state,
+                        verificationFailureReason = dlOutcome.reason
+                    )
+                    return@withContext state
+                }
+                is DownloadOutcome.Success -> dlOutcome.file
+            }
+
+            // Step 1: Validate ZIP integrity & optional published ZIP SHA-256
             _uiState.value = _uiState.value.copy(
                 buildStatus = UpdateBuildStatus.VERIFYING,
+                statusDetail = "Validating ZIP archive...",
+                verificationStatus = "Checking ZIP archive...",
                 downloadState = UpdateDownloadState.Verifying,
-                apkExtracted = false,
-                verificationFailureReason = ""
+                apkExtracted = false
             )
-            val zipChecksumFailure = ApkVerifier.verifyZipChecksum(downloadedFile, manifest.zipSha256)
-            if (zipChecksumFailure != null) {
-                runCatching { downloadedFile.delete() }
-                val fail = UpdateDownloadState.Failed(zipChecksumFailure.reason, isInterrupted = false)
+            val zipFailure = ApkVerifier.verifyZipChecksum(downloadedZip, release.publishedZipSha256)
+            if (zipFailure != null) {
+                writeVerificationDiagnostic(downloadedZip.name, zipFailure.errorCode, zipFailure.reason)
+                val fail = UpdateDownloadState.Failed(zipFailure.reason, isInterrupted = false)
                 _uiState.value = _uiState.value.copy(
-                    buildStatus = UpdateBuildStatus.ERROR,
-                    downloadState = fail,
-                    checksumVerificationStatus = "FAILED (${zipChecksumFailure.errorCode})",
-                    promptDecisionReason = zipChecksumFailure.reason,
+                    isOperationInFlight = false,
+                    buildStatus = UpdateBuildStatus.UPDATE_FAILED,
+                    statusDetail = zipFailure.reason,
+                    extractionStatus = "Blocked (${zipFailure.errorCode})",
+                    verificationStatus = "FAILED (${zipFailure.errorCode})",
+                    checksumVerificationStatus = "FAILED (${zipFailure.errorCode})",
                     apkExtracted = false,
-                    verificationFailureReason = zipChecksumFailure.reason
+                    downloadState = fail,
+                    verificationFailureReason = zipFailure.reason
                 )
                 return@withContext fail
             }
 
-            // Safely extract exactly one APK into updater temp directory
+            // Step 2: Extract ZIP safely (Zip Slip guard, enforce exactly 1 APK)
             _uiState.value = _uiState.value.copy(
                 buildStatus = UpdateBuildStatus.EXTRACTING,
-                downloadState = UpdateDownloadState.Extracting(downloadedFile.name)
+                statusDetail = "Extracting APK from ${downloadedZip.name}...",
+                extractionStatus = "Extracting...",
+                downloadState = UpdateDownloadState.Extracting(downloadedZip.name)
             )
             val extractDir = UpdateDownloader.extractedDir(context.filesDir)
-            when (val extractResult = SafeZipExtractor.extractSingleApk(
-                zipFile = downloadedFile,
-                targetDir = extractDir,
-                expectedApkFilename = manifest.apkFilename
-            )) {
+            val extractedApk: File = when (
+                val extractResult = SafeZipExtractor.extractSingleApk(
+                    zipFile = downloadedZip,
+                    targetDir = extractDir,
+                    expectedApkFilename = ""
+                )
+            ) {
                 is SafeExtractResult.Failure -> {
-                    runCatching { downloadedFile.delete() }
                     SafeZipExtractor.clearDirectory(extractDir)
+                    writeVerificationDiagnostic(downloadedZip.name, extractResult.errorCode, extractResult.reason)
                     val fail = UpdateDownloadState.Failed(extractResult.reason, isInterrupted = false)
                     _uiState.value = _uiState.value.copy(
-                        buildStatus = UpdateBuildStatus.ERROR,
-                        downloadState = fail,
-                        checksumVerificationStatus = "ZIP verified; extraction FAILED (${extractResult.errorCode})",
-                        promptDecisionReason = extractResult.reason,
+                        isOperationInFlight = false,
+                        buildStatus = UpdateBuildStatus.UPDATE_FAILED,
+                        statusDetail = extractResult.reason,
+                        extractionStatus = "FAILED (${extractResult.errorCode})",
+                        verificationStatus = "Aborted",
                         apkExtracted = false,
+                        downloadState = fail,
                         verificationFailureReason = extractResult.reason
                     )
                     return@withContext fail
                 }
-                is SafeExtractResult.Success -> {
-                    apkWasExtracted = true
-                    extractResult.apkFile
-                }
+                is SafeExtractResult.Success -> extractResult.apkFile
             }
-        } else {
-            downloadedFile
-        }
 
-        // Verify extracted (or legacy direct) APK checksum, manifest validity, package ID, versionCode, signing cert
-        _uiState.value = _uiState.value.copy(
-            buildStatus = UpdateBuildStatus.VERIFYING,
-            downloadState = UpdateDownloadState.Verifying,
-            apkExtracted = apkWasExtracted,
-            verificationFailureReason = ""
-        )
-        val verification = ApkVerifier.verifyDownloadedApk(
-            apkFile = apkToVerify,
-            manifest = manifest,
-            installedVersionCode = installedVersionCode.toLong(),
-            expectedPackageName = context.packageName,
-            inspector = inspector,
-            apkExtracted = apkWasExtracted
-        )
+            // Step 3: Verify package ID, higher versionCode, signing cert against installed app, optional APK checksum
+            _uiState.value = _uiState.value.copy(
+                buildStatus = UpdateBuildStatus.VERIFYING,
+                statusDetail = "Verifying APK package, version, and signing certificate...",
+                extractionStatus = "Extracted ${extractedApk.name}",
+                verificationStatus = "Verifying package & signature...",
+                apkExtracted = true,
+                downloadState = UpdateDownloadState.Verifying
+            )
 
-        when (verification) {
-            is ApkVerificationResult.Invalid -> {
-                // Never install a corrupted, mismatched, or tampered APK
-                runCatching { apkToVerify.delete() }
-                if (isZip) {
-                    runCatching { downloadedFile.delete() }
-                    SafeZipExtractor.clearDirectory(UpdateDownloader.extractedDir(context.filesDir))
-                }
-                val isSigFailure = verification.errorCode.contains("SIGNATURE") || verification.errorCode.contains("CERT")
-                val diag = verification.diagnostics
-                val fail = UpdateDownloadState.Failed(verification.reason, isInterrupted = false)
-                _uiState.value = _uiState.value.copy(
-                    buildStatus = UpdateBuildStatus.ERROR,
-                    downloadState = fail,
-                    checksumVerificationStatus = if (isSigFailure) "Passed" else "FAILED (${verification.errorCode})",
-                    signingVerificationStatus = if (isSigFailure) "FAILED (${verification.errorCode})" else _uiState.value.signingVerificationStatus,
-                    promptDecisionReason = verification.reason,
-                    installedCertSha256 = diag.installedCertSha256.ifBlank { _uiState.value.installedCertSha256 },
-                    updateCertSha256 = diag.updateCertSha256,
-                    expectedCertSha256 = diag.expectedCertSha256.ifBlank { _uiState.value.expectedCertSha256 },
-                    apkExtracted = diag.apkExtracted,
-                    packageIdsMatch = diag.packageIdsMatch,
-                    certificateMatches = diag.certificateMatches,
-                    signatureSchemesDetected = diag.signatureSchemesDetected,
-                    verificationFailureReason = diag.failureReason.ifBlank { verification.reason }
-                )
-                fail
-            }
-            is ApkVerificationResult.Valid -> {
-                store.pendingTargetVersionCode = manifest.versionCode
-                store.pendingTargetCommit = manifest.commit
-                val diag = verification.diagnostics
-                val state = if (canRequestPackageInstalls()) {
-                    UpdateDownloadState.ReadyToInstall(apkToVerify.absolutePath, manifest.versionName)
-                } else {
-                    UpdateDownloadState.PermissionRequired(
-                        apkPath = apkToVerify.absolutePath,
-                        reason = "Android requires permission for QuizPilot to open the system installer for this verified update."
+            val verification = ApkVerifier.verifyDownloadedApk(
+                apkFile = extractedApk,
+                release = release,
+                installedVersionCode = installedVersionCode.toLong(),
+                expectedPackageName = context.packageName,
+                inspector = inspector,
+                apkExtracted = true
+            )
+
+            when (verification) {
+                is ApkVerificationResult.Invalid -> {
+                    // Never leave an untrusted/invalid APK ready to install; preserve diagnostic log
+                    runCatching { extractedApk.delete() }
+                    SafeZipExtractor.clearDirectory(extractDir)
+                    writeVerificationDiagnostic(extractedApk.name, verification.errorCode, verification.reason)
+
+                    val diag = verification.diagnostics
+                    val isSigFailure = verification.errorCode.contains("SIGNATURE") || verification.errorCode.contains("CERT")
+                    val fail = UpdateDownloadState.Failed(verification.reason, isInterrupted = false)
+                    _uiState.value = _uiState.value.copy(
+                        isOperationInFlight = false,
+                        buildStatus = UpdateBuildStatus.UPDATE_FAILED,
+                        statusDetail = verification.reason,
+                        verificationStatus = "FAILED (${verification.errorCode})",
+                        checksumVerificationStatus = diag.checksumStatus,
+                        signingVerificationStatus = if (isSigFailure) {
+                            "FAILED (${verification.errorCode})"
+                        } else {
+                            _uiState.value.signingVerificationStatus
+                        },
+                        installedCertSha256 = diag.installedCertSha256.ifBlank { _uiState.value.installedCertSha256 },
+                        updateCertSha256 = diag.updateCertSha256,
+                        apkExtracted = diag.apkExtracted,
+                        packageIdsMatch = diag.packageIdsMatch,
+                        certificateMatches = diag.certificateMatches,
+                        signatureSchemesDetected = diag.signatureSchemesDetected,
+                        verificationFailureReason = diag.failureReason.ifBlank { verification.reason },
+                        downloadState = fail
                     )
+                    fail
                 }
-                _uiState.value = _uiState.value.copy(
-                    buildStatus = UpdateBuildStatus.INSTALL_READY,
-                    downloadState = state,
-                    hasInstallPermission = canRequestPackageInstalls(),
-                    checksumVerificationStatus = if (isZip) "Verified (ZIP + APK SHA-256)" else "Verified (APK SHA-256)",
-                    signingVerificationStatus = "Verified (matches installed app)",
-                    apkAvailable = true,
-                    installedCertSha256 = diag.installedCertSha256.ifBlank { _uiState.value.installedCertSha256 },
-                    updateCertSha256 = diag.updateCertSha256,
-                    expectedCertSha256 = diag.expectedCertSha256.ifBlank { _uiState.value.expectedCertSha256 },
-                    apkExtracted = diag.apkExtracted,
-                    packageIdsMatch = diag.packageIdsMatch,
-                    certificateMatches = diag.certificateMatches,
-                    signatureSchemesDetected = diag.signatureSchemesDetected,
-                    verificationFailureReason = ""
-                )
-                state
+                is ApkVerificationResult.Valid -> {
+                    store.pendingTargetReleaseNumber = release.releaseNumber
+                    store.pendingTargetVersionCode = verification.info.versionCode.toInt()
+                    store.pendingInstallLaunched = false
+
+                    val diag = verification.diagnostics
+                    val hasPerm = canRequestPackageInstalls()
+                    val state = if (hasPerm) {
+                        UpdateDownloadState.ReadyToInstall(extractedApk.absolutePath, release.displayTitle)
+                    } else {
+                        UpdateDownloadState.PermissionRequired(
+                            apkPath = extractedApk.absolutePath,
+                            reason = "Allow 'Install unknown apps' for QuizPilot so Android can install ${release.displayTitle}."
+                        )
+                    }
+                    _uiState.value = _uiState.value.copy(
+                        isOperationInFlight = false,
+                        buildStatus = UpdateBuildStatus.INSTALL_READY,
+                        statusDetail = "Update ready to install",
+                        verificationStatus = "Passed",
+                        installationStatus = if (hasPerm) "Ready to launch Android installer" else "Install permission required",
+                        checksumVerificationStatus = diag.checksumStatus,
+                        signingVerificationStatus = "Verified (matches installed app)",
+                        availableVersionCode = verification.info.versionCode.toInt(),
+                        hasInstallPermission = hasPerm,
+                        installedCertSha256 = diag.installedCertSha256.ifBlank { _uiState.value.installedCertSha256 },
+                        updateCertSha256 = diag.updateCertSha256,
+                        apkExtracted = diag.apkExtracted,
+                        packageIdsMatch = diag.packageIdsMatch,
+                        certificateMatches = diag.certificateMatches,
+                        signatureSchemesDetected = diag.signatureSchemesDetected,
+                        verificationFailureReason = "",
+                        downloadState = state
+                    )
+                    state
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } finally {
+            operationInFlight.set(false)
+            if (_uiState.value.isOperationInFlight) {
+                _uiState.value = _uiState.value.copy(isOperationInFlight = false)
             }
         }
     }
@@ -770,42 +720,52 @@ class AppUpdateManager(
     }
 
     /**
-     * Hands a verified extracted `.apk` file to the official Android Package Installer via
-     * `FileProvider`. Strictly refuses `.zip` or non-APK paths.
+     * Hands a verified extracted `.apk` file to Android's official Package Installer via
+     * `FileProvider`. Strictly refuses `.zip` or non-APK paths and never attempts silent install.
      */
     fun launchSystemInstaller(apkPath: String): Boolean {
         val apkFile = File(apkPath)
         if (!apkFile.name.lowercase().endsWith(".apk")) {
+            val reason = "Refused to pass non-APK archive (${apkFile.name}) to Android Package Installer."
             _uiState.value = _uiState.value.copy(
-                buildStatus = UpdateBuildStatus.ERROR,
-                downloadState = UpdateDownloadState.Failed(
-                    "Refused to pass non-APK archive (${apkFile.name}) to Android Package Installer."
-                )
+                buildStatus = UpdateBuildStatus.UPDATE_FAILED,
+                statusDetail = reason,
+                installationStatus = "Blocked (non-APK file)",
+                downloadState = UpdateDownloadState.Failed(reason)
             )
             return false
         }
         if (!apkFile.exists()) {
+            val reason = "Verified APK file is no longer available. Download ${UpdateConfig.displayNameForRelease(installedReleaseNumber + 1)} again."
             _uiState.value = _uiState.value.copy(
-                buildStatus = UpdateBuildStatus.ERROR,
-                downloadState = UpdateDownloadState.Failed("Verified APK file is no longer available. Download again.")
+                buildStatus = UpdateBuildStatus.UPDATE_FAILED,
+                statusDetail = reason,
+                installationStatus = "APK missing",
+                downloadState = UpdateDownloadState.Failed(reason)
             )
             return false
         }
         if (!canRequestPackageInstalls()) {
+            val reason = "Allow 'Install unknown apps' for QuizPilot so Android can show the official installer."
             _uiState.value = _uiState.value.copy(
-                downloadState = UpdateDownloadState.PermissionRequired(
-                    apkPath = apkPath,
-                    reason = "Allow 'Install unknown apps' for QuizPilot so Android can show the standard update confirmation screen."
-                ),
+                buildStatus = UpdateBuildStatus.INSTALL_READY,
+                statusDetail = "Install permission required",
+                installationStatus = "Permission required",
+                downloadState = UpdateDownloadState.PermissionRequired(apkPath = apkPath, reason = reason),
                 hasInstallPermission = false
             )
             return false
         }
-        val versionLabel = (_uiState.value.downloadState as? UpdateDownloadState.ReadyToInstall)?.versionName
-            ?: _uiState.value.availableManifest?.versionName.orEmpty()
+        val title = (_uiState.value.downloadState as? UpdateDownloadState.ReadyToInstall)?.displayTitle
+            ?: _uiState.value.availableDisplayName.ifBlank {
+                UpdateConfig.displayNameForRelease(installedReleaseNumber + 1)
+            }
+        store.pendingInstallLaunched = true
         _uiState.value = _uiState.value.copy(
             buildStatus = UpdateBuildStatus.INSTALLING,
-            downloadState = UpdateDownloadState.Installing(apkPath, versionLabel)
+            statusDetail = "Installing $title via Android Package Installer...",
+            installationStatus = "Installer opened — waiting for confirmation",
+            downloadState = UpdateDownloadState.Installing(apkPath, title)
         )
         return runCatching {
             val uri = FileProvider.getUriForFile(
@@ -821,243 +781,134 @@ class AppUpdateManager(
             context.startActivity(intent)
             true
         }.getOrElse { ex ->
+            store.pendingInstallLaunched = false
+            val reason = "Could not open Android Package Installer: ${ex.message ?: "error"}"
             _uiState.value = _uiState.value.copy(
-                buildStatus = UpdateBuildStatus.INSTALL_READY,
-                downloadState = UpdateDownloadState.Failed("Could not launch Android installer: ${ex.message ?: "error"}")
+                buildStatus = UpdateBuildStatus.UPDATE_FAILED,
+                statusDetail = reason,
+                installationStatus = "Installer failed to start",
+                downloadState = UpdateDownloadState.Failed(reason)
             )
             false
         }
     }
 
-    private fun fetchUpdateManifest(): UpdateManifest? {
-        val url = BuildConfig.UPDATE_MANIFEST_URL
-        if (!SourceChangeFilter.isTrustedHttpsUrl(url)) return null
-        val resp = HttpClientGateway.get(url, connectTimeoutMs = 4500, readTimeoutMs = 6000)
-        if (resp.statusCode !in 200..299) return null
-        return parseManifestJson(resp.body)
-    }
-
-    private fun fetchLatestActionsRun(targetCommitSha: String): GitHubActionsRunStatus? {
-        val url = "https://api.github.com/repos/${UpdateConfig.REPO_OWNER}/${UpdateConfig.REPO_NAME}/actions/runs?branch=${UpdateConfig.BRANCH}&per_page=5"
-        if (!SourceChangeFilter.isTrustedHttpsUrl(url)) return null
-        val resp = HttpClientGateway.get(
-            url = url,
-            headers = mapOf("Accept" to "application/vnd.github+json"),
-            connectTimeoutMs = 4500,
-            readTimeoutMs = 6000
-        )
-        if (resp.statusCode !in 200..299) return null
-        return parseActionsRunsJson(resp.body, targetCommitSha)
-    }
-
-    private fun fetchRelevantSourceChanges(): SourceChangeReport? {
-        val commitsUrl = "https://api.github.com/repos/${UpdateConfig.REPO_OWNER}/${UpdateConfig.REPO_NAME}/commits?sha=${UpdateConfig.BRANCH}&per_page=20"
-        if (!SourceChangeFilter.isTrustedHttpsUrl(commitsUrl)) return null
-        val resp = HttpClientGateway.get(
-            url = commitsUrl,
-            headers = mapOf("Accept" to "application/vnd.github+json"),
-            connectTimeoutMs = 4500,
-            readTimeoutMs = 6000
-        )
-        if (resp.statusCode !in 200..299) return null
-        val arr = runCatching { JSONArray(resp.body) }.getOrNull() ?: return null
-        if (arr.length() == 0) return null
-
-        val latestSha = arr.optJSONObject(0)?.optString("sha")?.trim().orEmpty()
-        if (latestSha.isEmpty()) return null
-
-        // Preferred: single Compare API call when installed commit is known (accurately lists all 19+ files)
-        if (installedSourceCommit.isNotBlank() &&
-            !installedSourceCommit.equals("local-dev", ignoreCase = true) &&
-            !commitsMatch(installedSourceCommit, latestSha)
-        ) {
-            val compareUrl = "https://api.github.com/repos/${UpdateConfig.REPO_OWNER}/${UpdateConfig.REPO_NAME}/compare/$installedSourceCommit...$latestSha"
-            if (SourceChangeFilter.isTrustedHttpsUrl(compareUrl)) {
-                val compareResp = HttpClientGateway.get(
-                    url = compareUrl,
-                    headers = mapOf("Accept" to "application/vnd.github+json"),
-                    connectTimeoutMs = 4500,
-                    readTimeoutMs = 6000
-                )
-                if (compareResp.statusCode in 200..299) {
-                    val compareReport = parseCompareJson(compareResp.body, latestSha)
-                    if (compareReport != null) return compareReport
-                }
-            }
-        }
-
-        // Fallback: inspect up to 8 individual commits
-        var latestRelevantSha = ""
-        val relevantFiles = mutableListOf<String>()
-        var anyCommitInspected = false
-
-        val inspectCount = arr.length().coerceAtMost(8)
-        for (i in 0 until inspectCount) {
-            val sha = arr.optJSONObject(i)?.optString("sha")?.trim().orEmpty()
-            if (sha.isEmpty()) continue
-            val detailUrl = "https://api.github.com/repos/${UpdateConfig.REPO_OWNER}/${UpdateConfig.REPO_NAME}/commits/$sha"
-            val detailResp = HttpClientGateway.get(
-                url = detailUrl,
-                headers = mapOf("Accept" to "application/vnd.github+json"),
-                connectTimeoutMs = 4000,
-                readTimeoutMs = 5000
+    private fun writeVerificationDiagnostic(targetName: String, code: String, reason: String) {
+        runCatching {
+            val dir = UpdateDownloader.diagnosticsDir(context.filesDir)
+            val file = File(dir, "verification_failure_${System.currentTimeMillis()}.txt")
+            file.writeText(
+                buildString {
+                    appendLine("QuizPilot Update Verification Failure")
+                    appendLine("InstalledRelease: ${UpdateConfig.displayNameForRelease(installedReleaseNumber)}")
+                    appendLine("InstalledVersionCode: $installedVersionCode")
+                    appendLine("TargetFile: $targetName")
+                    appendLine("ErrorCode: $code")
+                    appendLine("Reason: $reason")
+                },
+                Charsets.UTF_8
             )
-            if (detailResp.statusCode !in 200..299) continue
-            anyCommitInspected = true
-            val filesArr = runCatching { JSONObject(detailResp.body).optJSONArray("files") }.getOrNull() ?: continue
-            val changedNames = buildList {
-                for (f in 0 until filesArr.length()) {
-                    val name = filesArr.optJSONObject(f)?.optString("filename")?.trim().orEmpty()
-                    if (name.isNotEmpty()) add(name)
-                }
-            }
-            val rel = SourceChangeFilter.filterRelevant(changedNames)
-            if (rel.isNotEmpty()) {
-                if (latestRelevantSha.isEmpty()) latestRelevantSha = sha
-                relevantFiles.addAll(rel)
-            }
         }
-
-        val distinctRel = relevantFiles.distinct()
-        val ignoredOnly = anyCommitInspected && distinctRel.isEmpty()
-        return SourceChangeReport(
-            latestCommitSha = latestSha,
-            latestRelevantCommitSha = latestRelevantSha,
-            changedRelevantFiles = distinctRel,
-            ignoredOnly = ignoredOnly,
-            summary = if (ignoredOnly) {
-                "Documentation or non-app changes only (ignored)"
-            } else if (!anyCommitInspected) {
-                "Commit diff unavailable (API limit or network error)"
-            } else {
-                SourceChangeFilter.summarizeChangedFiles(distinctRel)
-            },
-            changedFileCount = distinctRel.size,
-            detailsComplete = anyCommitInspected
-        )
     }
 
     companion object {
-        /**
-         * Compares two commit SHAs supporting exact full 40-char matches as well as abbreviated
-         * prefixes (>= 7 hex characters, e.g. `c24484e9998e` vs full SHA).
-         */
-        fun commitsMatch(a: String, b: String): Boolean {
-            val na = a.trim().lowercase()
-            val nb = b.trim().lowercase()
-            if (na.isEmpty() || nb.isEmpty()) return false
-            if (na == nb) return true
-            val minLen = minOf(na.length, nb.length)
-            return minLen >= 7 && (na.startsWith(nb) || nb.startsWith(na))
-        }
+        private val BODY_ZIP_SHA_REGEX = Regex("ZIP[_\\s-]*SHA-?256\\s*[:=]\\s*([0-9a-fA-F]{64})", RegexOption.IGNORE_CASE)
+        private val BODY_APK_SHA_REGEX = Regex("APK[_\\s-]*SHA-?256\\s*[:=]\\s*([0-9a-fA-F]{64})", RegexOption.IGNORE_CASE)
+        private val BODY_VERSION_CODE_REGEX = Regex("VERSION[_\\s-]*CODE\\s*[:=]\\s*(\\d+)", RegexOption.IGNORE_CASE)
 
-        fun parseCompareJson(rawJson: String, latestSha: String): SourceChangeReport? {
-            return runCatching {
-                val obj = JSONObject(rawJson)
-                val filesArr = obj.optJSONArray("files") ?: JSONArray()
-                val allNames = buildList {
-                    for (i in 0 until filesArr.length()) {
-                        val name = filesArr.optJSONObject(i)?.optString("filename")?.trim().orEmpty()
-                        if (name.isNotEmpty()) add(name)
-                    }
-                }
-                val relevant = SourceChangeFilter.filterRelevant(allNames)
-                val ignoredOnly = allNames.isNotEmpty() && relevant.isEmpty()
-                val effectiveRelevantSha = if (relevant.isNotEmpty()) latestSha else ""
-                val summary = if (ignoredOnly) {
-                    "Documentation or non-app changes only (ignored)"
-                } else {
-                    SourceChangeFilter.summarizeChangedFiles(relevant)
-                }
-                SourceChangeReport(
-                    latestCommitSha = latestSha,
-                    latestRelevantCommitSha = effectiveRelevantSha,
-                    changedRelevantFiles = relevant,
-                    ignoredOnly = ignoredOnly,
-                    summary = summary,
-                    changedFileCount = relevant.size,
-                    detailsComplete = true
+        fun parsePublicReleaseJson(rawJson: String, expectedReleaseNumber: Int): ReleaseLookupOutcome {
+            val obj = runCatching { JSONObject(rawJson) }.getOrNull()
+                ?: return ReleaseLookupOutcome.InvalidRelease("Received malformed release JSON from GitHub.")
+
+            val isDraft = obj.optBoolean("draft", false)
+            if (isDraft) {
+                return ReleaseLookupOutcome.NotPublished("Release ${UpdateConfig.tagForRelease(expectedReleaseNumber)} is a draft.")
+            }
+
+            val tagName = obj.optString("tag_name").trim()
+            val releaseName = obj.optString("name").trim()
+            val parsedNumber = UpdateConfig.parseReleaseNumber(tagName, releaseName)
+                ?: return ReleaseLookupOutcome.InvalidRelease(
+                    "Release tag \"$tagName\" does not match expected sequential format quizpilot-<number>."
                 )
-            }.getOrNull()
-        }
 
-        fun parseActionsRunsJson(rawJson: String, targetCommitSha: String): GitHubActionsRunStatus? {
-            return runCatching {
-                val obj = JSONObject(rawJson)
-                val runs = obj.optJSONArray("workflow_runs") ?: return null
-                if (runs.length() == 0) {
-                    return GitHubActionsRunStatus(status = "none", conclusion = "", headSha = "")
-                }
-                var chosen: JSONObject? = null
-                if (targetCommitSha.isNotBlank()) {
-                    for (i in 0 until runs.length()) {
-                        val run = runs.optJSONObject(i) ?: continue
-                        val sha = run.optString("head_sha", "").trim()
-                        if (commitsMatch(sha, targetCommitSha)) {
-                            chosen = run
-                            break
-                        }
-                    }
-                }
-                val runObj = chosen ?: runs.optJSONObject(0) ?: return null
-                val status = runObj.optString("status", "").trim()
-                val conclusion = if (runObj.isNull("conclusion")) "" else runObj.optString("conclusion", "").trim()
-                val headSha = runObj.optString("head_sha", "").trim()
-                val htmlUrl = runObj.optString("html_url", "").trim()
-                val runNumber = runObj.optInt("run_number", 0)
-                val name = runObj.optString("display_title", runObj.optString("name", "")).trim()
-                val updatedAt = runObj.optString("updated_at", "").trim()
-                val errSummary = if (status.equals("completed", true) && !conclusion.equals("success", true)) {
-                    "Run #$runNumber $conclusion${if (name.isNotBlank()) " ($name)" else ""}"
+            if (parsedNumber != expectedReleaseNumber) {
+                return ReleaseLookupOutcome.InvalidRelease(
+                    "Expected ${UpdateConfig.tagForRelease(expectedReleaseNumber)}, but GitHub returned \"$tagName\"."
+                )
+            }
+
+            val assets: JSONArray = obj.optJSONArray("assets")
+                ?: return ReleaseLookupOutcome.InvalidRelease("Release $tagName has no assets list.")
+
+            data class ZipAssetCandidate(
+                val name: String,
+                val downloadUrl: String,
+                val size: Long,
+                val digestSha256: String
+            )
+
+            val zipCandidates = mutableListOf<ZipAssetCandidate>()
+            for (i in 0 until assets.length()) {
+                val asset = assets.optJSONObject(i) ?: continue
+                val assetName = asset.optString("name").trim()
+                val dlUrl = asset.optString("browser_download_url").trim()
+                if (!assetName.lowercase().endsWith(".zip")) continue
+                if (!SourceChangeFilter.isTrustedHttpsUrl(dlUrl)) continue
+
+                val rawDigest = asset.optString("digest").trim()
+                val digestHex = if (rawDigest.startsWith("sha256:", ignoreCase = true)) {
+                    rawDigest.substringAfter(':').trim().takeIf { SourceChangeFilter.isValidSha256Hex(it) }.orEmpty()
                 } else {
                     ""
                 }
-                GitHubActionsRunStatus(
-                    status = status,
-                    conclusion = conclusion,
-                    headSha = headSha,
-                    htmlUrl = htmlUrl,
-                    runNumber = runNumber,
-                    displayName = name,
-                    updatedAt = updatedAt,
-                    errorSummary = errSummary
+                zipCandidates.add(
+                    ZipAssetCandidate(
+                        name = assetName,
+                        downloadUrl = dlUrl,
+                        size = asset.optLong("size", -1L),
+                        digestSha256 = digestHex
+                    )
                 )
-            }.getOrNull()
-        }
+            }
 
-        fun parseManifestJson(rawJson: String): UpdateManifest? {
-            return runCatching {
-                val obj = JSONObject(rawJson)
-                val legacyApkUrl = obj.optString("apkUrl", "").trim()
-                val artifactUrl = obj.optString("artifactUrl", "").trim().ifBlank { legacyApkUrl }
-                val legacySha256 = obj.optString("sha256", "").trim()
-                val apkSha256 = obj.optString("apkSha256", "").trim().ifBlank { legacySha256 }
-                val zipSha256 = obj.optString("zipSha256", "").trim()
-                val rawFormat = obj.optString("artifactFormat", "").trim()
-                val inferredFormat = when {
-                    rawFormat.isNotBlank() -> rawFormat.lowercase()
-                    artifactUrl.substringBefore('?').endsWith(".zip", ignoreCase = true) || zipSha256.isNotBlank() -> "zip"
-                    else -> "apk"
-                }
-                UpdateManifest(
-                    status = obj.optString("status", "").trim(),
-                    commit = obj.optString("commit", "").trim(),
-                    versionCode = obj.optInt("versionCode", 0),
-                    versionName = obj.optString("versionName", "").trim(),
-                    apkUrl = legacyApkUrl.ifBlank { if (inferredFormat == "apk") artifactUrl else "" },
-                    sha256 = legacySha256.ifBlank { apkSha256 },
-                    buildTimestamp = obj.optString("buildTimestamp", "").trim(),
-                    changedFilesSummary = obj.optString("changedFilesSummary", "").trim(),
-                    description = obj.optString("description", "").trim(),
-                    artifactFormat = inferredFormat,
-                    apkFilename = obj.optString("apkFilename", "").trim(),
-                    artifactUrl = artifactUrl,
-                    zipSha256 = zipSha256,
-                    apkSha256 = apkSha256,
-                    signingCertificate = obj.optString("signingCertificate", "").trim(),
-                    changedFileCount = obj.optInt("changedFileCount", 0)
+            if (zipCandidates.isEmpty()) {
+                return ReleaseLookupOutcome.InvalidRelease(
+                    "Release ${UpdateConfig.displayNameForRelease(parsedNumber)} does not provide a valid ZIP asset."
                 )
-            }.getOrNull()
+            }
+            val chosenZip = if (zipCandidates.size == 1) {
+                zipCandidates.first()
+            } else {
+                zipCandidates.firstOrNull {
+                    it.name.equals("QuizPilot-$parsedNumber.zip", ignoreCase = true)
+                } ?: return ReleaseLookupOutcome.InvalidRelease(
+                    "Release ${UpdateConfig.displayNameForRelease(parsedNumber)} contains multiple ZIP assets; expected one update ZIP."
+                )
+            }
+
+            val body = obj.optString("body").orEmpty()
+            val bodyZipSha = BODY_ZIP_SHA_REGEX.find(body)?.groupValues?.get(1)?.lowercase().orEmpty()
+            val bodyApkSha = BODY_APK_SHA_REGEX.find(body)?.groupValues?.get(1)?.lowercase().orEmpty()
+            val bodyVersionCode = BODY_VERSION_CODE_REGEX.find(body)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+
+            val resolvedZipSha = chosenZip.digestSha256.ifBlank { bodyZipSha }
+
+            return ReleaseLookupOutcome.Available(
+                NumberedUpdateRelease(
+                    releaseNumber = parsedNumber,
+                    tagName = tagName.ifBlank { UpdateConfig.tagForRelease(parsedNumber) },
+                    releaseName = releaseName.ifBlank { UpdateConfig.displayNameForRelease(parsedNumber) },
+                    zipAssetName = chosenZip.name,
+                    zipDownloadUrl = chosenZip.downloadUrl,
+                    zipSizeBytes = chosenZip.size,
+                    publishedZipSha256 = resolvedZipSha,
+                    publishedApkSha256 = bodyApkSha,
+                    expectedVersionCode = bodyVersionCode,
+                    publishedAt = obj.optString("published_at").trim(),
+                    releaseNotes = body.trim()
+                )
+            )
         }
     }
 }

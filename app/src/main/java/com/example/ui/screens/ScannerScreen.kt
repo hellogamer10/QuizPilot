@@ -156,6 +156,43 @@ fun ScannerScreen(
                         }
                     }
 
+                    if (!scannerSnapshot.lastOcrWarning.isNullOrBlank() || scannerSnapshot.needsQuestionConfirmation) {
+                        val warnText = scannerSnapshot.lastOcrWarning
+                            ?: "Low OCR confidence or ambiguous operator — please verify or recapture."
+                        val suggestedExpr = scannerSnapshot.latestResult?.rawInput
+                            ?: scannerSnapshot.lastFailure?.rawInput
+                            ?: scannerSnapshot.detectedHighlights.firstOrNull()
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.5f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("scanner_ocr_warning_banner")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = warnText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                                )
+                                if (!suggestedExpr.isNullOrBlank()) {
+                                    TextButton(
+                                        onClick = { onCorrectOcrExpression(suggestedExpr) },
+                                        modifier = Modifier
+                                            .defaultMinSize(minHeight = 48.dp)
+                                            .testTag("scanner_ocr_warning_edit_button")
+                                    ) {
+                                        Text("Confirm / Edit Expression")
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // Ambiguous Multiple-Candidate Question Disambiguation
                     if (scannerSnapshot.ambiguousCandidates.size >= 2) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

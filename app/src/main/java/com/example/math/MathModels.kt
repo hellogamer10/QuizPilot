@@ -88,7 +88,8 @@ sealed interface MathSolveResult {
         val verificationStatus: VerificationStatus = VerificationStatus.LOCAL_DETERMINISTIC,
         val fingerprint: String? = null,
         val fromCache: Boolean = false,
-        val providerUsed: String? = null
+        val providerUsed: String? = null,
+        val originalRecognizedExpression: String? = null
     ) : MathSolveResult
 
     data class Failure(
@@ -100,6 +101,7 @@ sealed interface MathSolveResult {
         val needsManualReview: Boolean = false,
         val errorType: QuizErrorType? = null,
         val candidates: List<QuestionCandidate> = emptyList(),
-        val fingerprint: String? = null
+        val fingerprint: String? = null,
+        val originalRecognizedExpression: String? = null
     ) : MathSolveResult
 }

@@ -16,10 +16,11 @@ android {
     applicationId = "com.aistudio.mathpilot.x9k4mq"
     minSdk = 25
     targetSdk = 36
+    val releaseNum = System.getenv("QUIZPILOT_RELEASE_NUMBER")?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
     val ciVersionCode = System.getenv("QUIZPILOT_VERSION_CODE")?.trim()?.toIntOrNull()
     val ciVersionName = System.getenv("QUIZPILOT_VERSION_NAME")?.trim()?.takeIf { it.isNotEmpty() }
-    versionCode = ciVersionCode ?: 2
-    versionName = ciVersionName ?: "1.1"
+    versionCode = ciVersionCode ?: (10 + releaseNum)
+    versionName = ciVersionName ?: "$releaseNum.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -27,10 +28,10 @@ android {
       .replace("\"", "")
       .trim()
       .ifEmpty { "local-dev" }
+    buildConfigField("int", "RELEASE_NUMBER", releaseNum.toString())
     buildConfigField("String", "SOURCE_COMMIT_SHA", "\"$sourceCommitSha\"")
     buildConfigField("String", "UPDATE_REPO_OWNER", "\"hellogamer10\"")
     buildConfigField("String", "UPDATE_REPO_NAME", "\"QuizPilot\"")
-    buildConfigField("String", "UPDATE_MANIFEST_URL", "\"https://raw.githubusercontent.com/hellogamer10/QuizPilot/main/update-manifest.json\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,

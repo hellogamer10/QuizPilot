@@ -32,7 +32,9 @@ internal data class OcrExtractionOutput(
     val mathValidationWarning: String? = null,
     val usedSecondPass: Boolean = false,
     val wasCroppedToSelection: Boolean = false,
-    val selectionCropRect: Rect? = null
+    val selectionCropRect: Rect? = null,
+    val originalRecognizedLines: List<String> = emptyList(),
+    val hasAmbiguousOperator: Boolean = false
 )
 
 /**
@@ -139,9 +141,11 @@ internal class FrameOcrProcessor {
                 pass1Prep.recycleIfOwned()
             }
 
-            // Perform at most ONE contrast-enhanced retry pass when confidence is low or math looks suspicious.
+            // Perform at most ONE contrast-enhanced retry pass when confidence is low, math looks suspicious,
+            // or an operator like '÷' vs '+' appears visually ambiguous.
             val shouldRetry = pass1Output.isLowConfidence ||
                 pass1Output.needsUserConfirmation ||
+                pass1Output.hasAmbiguousOperator ||
                 (cropResult.wasCropped && pass1Output.lines.isEmpty())
             if (!shouldRetry) {
                 pass1Output
@@ -294,20 +298,54 @@ internal class FrameOcrProcessor {
     ): OcrExtractionOutput {
         val statusBarBottom = if (wasCroppedToSelection) 0 else (bitmapHeight * 0.036f).toInt()
         val rawLines = ArrayList<Pair<String, Rect?>>(visionText.textBlocks.size * 2)
+        val originalRecognizedLines = ArrayList<String>(visionText.textBlocks.size * 2)
         val confidences = HashMap<String, Float>()
         val answerTokens = ArrayList<OcrBoxedText>(visionText.textBlocks.size * 4)
+        val operatorWarnings = ArrayList<String>()
+        var hasAmbiguousOperator = false
 
         for (block in visionText.textBlocks) {
             for (line in block.lines) {
-                val text = line.text.trim()
+                val rawRecognizedText = line.text.trim()
                 val lineBox = line.boundingBox?.let { pass.toSourceRect(it) }
-                if (text.isEmpty()) continue
-                if (isOverlayChromeText(text)) continue
+                if (rawRecognizedText.isEmpty()) continue
+                if (isOverlayChromeText(rawRecognizedText)) continue
                 if (isExcludedBox(lineBox, statusBarBottom, overlayRectsInBitmap)) continue
+
+                val elementPairsInPass = ArrayList<Pair<String, Rect>>(line.elements.size)
+                for (element in line.elements) {
+                    val elText = element.text.trim()
+                    val elPassBox = element.boundingBox
+                    val elSourceBox = elPassBox?.let { pass.toSourceRect(it) }
+                    if (elText.isNotEmpty() && !isExcludedBox(elSourceBox, statusBarBottom, overlayRectsInBitmap) && elPassBox != null) {
+                        elementPairsInPass.add(elText to elPassBox)
+                    }
+                }
+
+                // Preserve raw recognized expression before operator disambiguation/normalization
+                originalRecognizedLines.add(rawRecognizedText)
+
+                // Pixel-geometry verification distinguishes `÷` from `+` without ever turning `÷` into `+`
+                val disambiguated = DivisionSymbolAnalyzer.disambiguateLine(
+                    lineText = rawRecognizedText,
+                    lineBoxInPass = line.boundingBox,
+                    elementPairsInPass = elementPairsInPass,
+                    passBitmap = pass.bitmap
+                )
+                val text = disambiguated.disambiguatedText
+                if (disambiguated.hasAmbiguousOperator) {
+                    hasAmbiguousOperator = true
+                    disambiguated.warningMessage?.let { operatorWarnings.add(it) }
+                }
 
                 rawLines.add(text to lineBox)
                 if (line.confidence > 0f) {
-                    confidences[text] = max(confidences[text] ?: 0f, line.confidence)
+                    val effectiveConf = if (disambiguated.hasAmbiguousOperator) {
+                        min(line.confidence, MathOcrValidator.CONFIRMATION_THRESHOLD - 0.05f)
+                    } else {
+                        line.confidence
+                    }
+                    confidences[text] = max(confidences[text] ?: 0f, effectiveConf)
                 }
                 answerTokens.add(
                     OcrBoxedText(
@@ -360,7 +398,26 @@ internal class FrameOcrProcessor {
         }
 
         val stackedFractions = extractStackedFractions(rawLines, confidences)
-        val mergedRows = mergeSameRowLines(rawLines)
+        val mergedRowsRaw = mergeSameRowLines(rawLines)
+        val mergedRows = mergedRowsRaw.map { (mergedText, mergedSourceBox) ->
+            val passBox = mergedSourceBox?.let { sourceRectToPassRect(it, pass) }
+            val matchingTokensInPass = rawLines.mapNotNull { (t, r) ->
+                if (r != null && mergedSourceBox != null && Rect.intersects(r, mergedSourceBox)) {
+                    t to sourceRectToPassRect(r, pass)
+                } else null
+            }
+            val res = DivisionSymbolAnalyzer.disambiguateLine(
+                lineText = mergedText,
+                lineBoxInPass = passBox,
+                elementPairsInPass = matchingTokensInPass,
+                passBitmap = pass.bitmap
+            )
+            if (res.hasAmbiguousOperator) {
+                hasAmbiguousOperator = true
+                res.warningMessage?.let { operatorWarnings.add(it) }
+            }
+            res.disambiguatedText to mergedSourceBox
+        }
         for ((mergedText, _) in mergedRows) {
             if (!confidences.containsKey(mergedText)) {
                 val parts = rawLines.filter { mergedText.contains(it.first) }
@@ -373,7 +430,8 @@ internal class FrameOcrProcessor {
         val validation = MathOcrValidator.evaluate(
             rawLines = rawLines.map { it.first },
             mergedOrSyntheticLines = (mergedRows + stackedFractions).map { it.first },
-            lineConfidences = confidences
+            lineConfidences = confidences,
+            operatorAmbiguityWarnings = operatorWarnings
         )
 
         return OcrExtractionOutput(
@@ -389,8 +447,18 @@ internal class FrameOcrProcessor {
             mathValidationWarning = validation.warningMessage,
             usedSecondPass = usedSecondPass,
             wasCroppedToSelection = wasCroppedToSelection,
-            selectionCropRect = selectionCropRect
+            selectionCropRect = selectionCropRect,
+            originalRecognizedLines = originalRecognizedLines,
+            hasAmbiguousOperator = hasAmbiguousOperator
         )
+    }
+
+    private fun sourceRectToPassRect(sourceRect: Rect, pass: OcrImagePreprocessor.PreparedPass): Rect {
+        val l = ((sourceRect.left - pass.offsetX) * pass.scaleX).toInt()
+        val t = ((sourceRect.top - pass.offsetY) * pass.scaleY).toInt()
+        val r = ((sourceRect.right - pass.offsetX) * pass.scaleX).toInt()
+        val b = ((sourceRect.bottom - pass.offsetY) * pass.scaleY).toInt()
+        return Rect(l, t, max(l + 1, r), max(t + 1, b))
     }
 
     private fun isOverlayChromeText(text: String): Boolean {

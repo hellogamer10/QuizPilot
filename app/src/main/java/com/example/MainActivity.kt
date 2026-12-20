@@ -212,7 +212,7 @@ fun MathPilotRoot(
                 Lifecycle.Event.ON_STOP -> viewModel.setAppInForeground(false)
                 Lifecycle.Event.ON_RESUME -> {
                     viewModel.refreshConnectivity()
-                    viewModel.refreshUpdateInstallPermission()
+                    viewModel.onAppResumed()
                     hasOverlayPermission = Settings.canDrawOverlays(context)
                     hasNotificationPermission = checkNotificationPermission(context)
                     hasAccessibilityPermission = AccessibilityServiceState.isConnected.value ||
@@ -603,14 +603,12 @@ fun MathPilotRoot(
                 }
             }
 
-            val pendingManifest = updateUiState.availableManifest
-            if (updateUiState.showUpdateDialog && pendingManifest != null) {
+            val pendingRelease = updateUiState.availableRelease
+            if (updateUiState.showUpdateDialog && pendingRelease != null) {
                 UpdateAvailableDialog(
-                    installedVersionName = updateUiState.installedVersionName,
+                    installedDisplayName = updateUiState.installedDisplayName,
                     installedVersionCode = updateUiState.installedVersionCode,
-                    installedSourceCommit = updateUiState.installedSourceCommit,
-                    changedFileCount = updateUiState.changedFileCount,
-                    manifest = pendingManifest,
+                    release = pendingRelease,
                     onDownloadUpdate = viewModel::downloadAvailableUpdate,
                     onLater = viewModel::dismissUpdateDialogForLater
                 )

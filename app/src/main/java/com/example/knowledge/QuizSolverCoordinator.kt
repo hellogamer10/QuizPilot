@@ -99,6 +99,27 @@ object QuizSolverCoordinator {
         val fingerprint = QuestionFingerprint.compute(classified, selectedSubjectOverride, selectionZoneKey)
         val modeKey = if (offlineOnlyMode) "OFFLINE" else "ONLINE"
 
+        // Pre-solve structural math validation when expression is mathematical (catches trailing operators,
+        // repeated operators, or unmatched brackets before offline/online solving).
+        if (classified.isMathematicalOrNumerical &&
+            (classified.subject == SubjectCategory.MATHEMATICS || selectedSubjectOverride == SubjectCategory.MATHEMATICS)
+        ) {
+            val exprValidation = com.example.scanner.MathOcrValidator.validateBeforeSolving(classified.cleanedQuestion)
+            if (!exprValidation.isValid) {
+                return MathSolveResult.Failure(
+                    rawInput = rawInput,
+                    interpretedExpression = classified.cleanedQuestion,
+                    reason = exprValidation.errorMessage ?: "Invalid mathematical expression.",
+                    subject = classified.subject,
+                    questionType = classified.questionType,
+                    needsManualReview = true,
+                    errorType = QuizErrorType.MATH_SYNTAX_UNSUPPORTED,
+                    fingerprint = fingerprint,
+                    originalRecognizedExpression = rawInput.trim()
+                )
+            }
+        }
+
         // Unlabeled diagram / chart check
         if (classified.requiresVisualDiagram &&
             !cleanedRaw.contains('=') &&
@@ -267,7 +288,8 @@ object QuizSolverCoordinator {
                     fingerprint = fingerprint,
                     verificationStatus = VerificationStatus.LOCAL_DETERMINISTIC,
                     isOnlineResult = false,
-                    providerUsed = "Local Math Engine"
+                    providerUsed = "Local Math Engine",
+                    originalRecognizedExpression = mathAttempt.originalRecognizedExpression ?: rawInput.trim()
                 )
                 return finalizeResult(out)
             }
@@ -340,7 +362,8 @@ object QuizSolverCoordinator {
                 questionType = classified.questionType,
                 fingerprint = fingerprint,
                 verificationStatus = VerificationStatus.LOCAL_DETERMINISTIC,
-                providerUsed = "Local Deterministic Engine"
+                providerUsed = "Local Deterministic Engine",
+                originalRecognizedExpression = localResult.originalRecognizedExpression ?: rawInput.trim()
             )
 
             // Online Math Verification: at most 1 online verification request if Wolfram|Alpha or AI configured

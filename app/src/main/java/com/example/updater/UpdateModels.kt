@@ -2,131 +2,43 @@ package com.example.updater
 
 import com.example.BuildConfig
 
-data class UpdateManifest(
-    val status: String,
-    val commit: String,
-    val versionCode: Int,
-    val versionName: String,
-    val apkUrl: String = "",
-    val sha256: String = "",
-    val buildTimestamp: String = "",
-    val changedFilesSummary: String = "",
-    val description: String = "",
-    val artifactFormat: String = "apk",
-    val apkFilename: String = "",
-    val artifactUrl: String = "",
-    val zipSha256: String = "",
-    val apkSha256: String = "",
-    val signingCertificate: String = "",
-    val changedFileCount: Int = 0
+/**
+ * Represents a published, non-draft public GitHub Release for QuizPilot following
+ * the sequential numbered release convention (`quizpilot-0`, `quizpilot-1`, ...).
+ */
+data class NumberedUpdateRelease(
+    val releaseNumber: Int,
+    val tagName: String,
+    val releaseName: String,
+    val zipAssetName: String,
+    val zipDownloadUrl: String,
+    val zipSizeBytes: Long = -1L,
+    val publishedZipSha256: String = "",
+    val publishedApkSha256: String = "",
+    val expectedVersionCode: Int = 0,
+    val publishedAt: String = "",
+    val releaseNotes: String = ""
 ) {
-    val resolvedArtifactUrl: String
-        get() = artifactUrl.ifBlank { apkUrl }
-
-    val resolvedApkSha256: String
-        get() = apkSha256.ifBlank { sha256 }
-
-    val isZipArtifact: Boolean
-        get() = artifactFormat.equals("zip", ignoreCase = true) ||
-            resolvedArtifactUrl.substringBefore('?').endsWith(".zip", ignoreCase = true)
-
-    val isLegacyApkArtifact: Boolean
-        get() = artifactFormat.equals("apk", ignoreCase = true) && !isZipArtifact
-
-    val hasValidFormat: Boolean
-        get() = artifactFormat.equals("zip", ignoreCase = true) ||
-            artifactFormat.equals("apk", ignoreCase = true)
-
-    val isReady: Boolean
-        get() = status.equals("ready", ignoreCase = true)
-
-    val isBuilding: Boolean
-        get() = status.equals("building", ignoreCase = true) ||
-            status.equals("in_progress", ignoreCase = true) ||
-            status.equals("pending", ignoreCase = true) ||
-            status.equals("queued", ignoreCase = true)
-
-    val isFailed: Boolean
-        get() = status.equals("failed", ignoreCase = true) ||
-            status.equals("error", ignoreCase = true)
-
-    val isIncomplete: Boolean
-        get() = status.equals("incomplete", ignoreCase = true)
-
-    val isNotPublished: Boolean
-        get() = status.equals("not_published", ignoreCase = true) || status.isBlank()
-
-    val shortCommit: String
-        get() = commit.take(12)
+    val displayTitle: String
+        get() = releaseName.ifBlank { UpdateConfig.displayNameForRelease(releaseNumber) }
 }
 
-data class GitHubActionsRunStatus(
-    val status: String,
-    val conclusion: String,
-    val headSha: String,
-    val htmlUrl: String = "",
-    val runNumber: Int = 0,
-    val displayName: String = "",
-    val updatedAt: String = "",
-    val errorSummary: String = ""
-) {
-    val isRunning: Boolean
-        get() = status.equals("queued", ignoreCase = true) ||
-            status.equals("in_progress", ignoreCase = true) ||
-            status.equals("waiting", ignoreCase = true) ||
-            status.equals("requested", ignoreCase = true) ||
-            status.equals("pending", ignoreCase = true)
-
-    val isCompletedSuccess: Boolean
-        get() = status.equals("completed", ignoreCase = true) &&
-            conclusion.equals("success", ignoreCase = true)
-
-    val isCompletedFailure: Boolean
-        get() = status.equals("completed", ignoreCase = true) &&
-            (conclusion.equals("failure", ignoreCase = true) ||
-                conclusion.equals("timed_out", ignoreCase = true) ||
-                conclusion.equals("cancelled", ignoreCase = true) ||
-                conclusion.equals("action_required", ignoreCase = true) ||
-                conclusion.equals("startup_failure", ignoreCase = true))
-
-    val displayLabel: String
-        get() = when {
-            isRunning -> "Running ($status)"
-            isCompletedSuccess -> "Success"
-            isCompletedFailure -> "Failed ($conclusion)"
-            status.equals("none", ignoreCase = true) -> "No run found"
-            status.isBlank() -> "Unknown"
-            else -> "$status${if (conclusion.isNotBlank()) " ($conclusion)" else ""}"
-        }
-}
-
-data class SourceChangeReport(
-    val latestCommitSha: String,
-    val latestRelevantCommitSha: String,
-    val changedRelevantFiles: List<String>,
-    val ignoredOnly: Boolean,
-    val summary: String,
-    val changedFileCount: Int = changedRelevantFiles.size,
-    val detailsComplete: Boolean = true
-)
-
+/**
+ * Exact updater lifecycle states surfaced cleanly in the UI and state machine.
+ */
 enum class UpdateBuildStatus(val label: String) {
-    UNKNOWN("Not checked yet"),
-    UP_TO_DATE("Up to date"),
-    SOURCE_CHANGES_DETECTED("Source changes detected — waiting for build."),
-    BUILDING("Building..."),
-    BUILD_FAILED("Build failed"),
-    BUILD_READY("Build ready"),
+    CHECKING("Checking..."),
+    UP_TO_DATE("You are using the latest version"),
     UPDATE_AVAILABLE("Update available"),
     DOWNLOADING("Downloading..."),
-    EXTRACTING("Extracting APK..."),
-    INSTALL_READY("Ready to install"),
-    INSTALLING("Installing..."),
+    EXTRACTING("Extracting..."),
     VERIFYING("Verifying..."),
-    INCOMPLETE("Build incomplete"),
-    NOT_PUBLISHED("No published build yet"),
-    OFFLINE_SKIPPED("Skipped (offline)"),
-    ERROR("Check failed")
+    INSTALL_READY("Update ready to install"),
+    INSTALLING("Installing..."),
+    VERIFYING_INSTALLATION("Verifying installation..."),
+    CLEANING_UP("Cleaning up..."),
+    UPDATE_COMPLETE("Update complete"),
+    UPDATE_FAILED("Update failed")
 }
 
 enum class PostUpdateVerificationStatus(val label: String) {
@@ -145,47 +57,42 @@ sealed interface UpdateDownloadState {
 
     data class Extracting(val archiveName: String) : UpdateDownloadState
     data object Verifying : UpdateDownloadState
-    data class ReadyToInstall(val apkPath: String, val versionName: String) : UpdateDownloadState
-    data class Installing(val apkPath: String, val versionName: String) : UpdateDownloadState
+    data class ReadyToInstall(val apkPath: String, val displayTitle: String) : UpdateDownloadState
+    data class Installing(val apkPath: String, val displayTitle: String) : UpdateDownloadState
     data class PermissionRequired(val apkPath: String, val reason: String) : UpdateDownloadState
     data object Cancelled : UpdateDownloadState
     data class Failed(val reason: String, val isInterrupted: Boolean = false) : UpdateDownloadState
 }
 
 data class UpdateUiState(
+    val installedReleaseNumber: Int = BuildConfig.RELEASE_NUMBER,
+    val installedDisplayName: String = UpdateConfig.displayNameForRelease(BuildConfig.RELEASE_NUMBER),
     val installedVersionName: String = BuildConfig.VERSION_NAME,
     val installedVersionCode: Int = BuildConfig.VERSION_CODE,
-    val installedSourceCommit: String = BuildConfig.SOURCE_COMMIT_SHA,
+    val availableReleaseNumber: Int? = null,
+    val availableDisplayName: String = "",
+    val availableRelease: NumberedUpdateRelease? = null,
     val autoCheckEnabled: Boolean = true,
     val isChecking: Boolean = false,
-    val buildStatus: UpdateBuildStatus = UpdateBuildStatus.UNKNOWN,
-    val statusDetail: String = "Tap Check for Updates to verify source changes and build readiness.",
-    val latestSourceCommit: String = "",
-    val latestRelevantCommit: String = "",
-    val latestBuiltCommit: String = "",
-    val changedFileCount: Int = 0,
-    val changedFilesSummary: String = "",
+    val isOperationInFlight: Boolean = false,
+    val hasCheckedAtLeastOnce: Boolean = false,
+    val buildStatus: UpdateBuildStatus = UpdateBuildStatus.UP_TO_DATE,
+    val statusDetail: String = "Tap Check for Updates to look for ${UpdateConfig.displayNameForRelease(BuildConfig.RELEASE_NUMBER + 1)}.",
+    val extractionStatus: String = "Idle",
+    val verificationStatus: String = "Pending",
+    val installationStatus: String = "Idle",
     val lastCheckAtMillis: Long = 0L,
-    val availableManifest: UpdateManifest? = null,
     val showUpdateDialog: Boolean = false,
     val downloadState: UpdateDownloadState = UpdateDownloadState.Idle,
     val postUpdateStatus: PostUpdateVerificationStatus = PostUpdateVerificationStatus.NONE,
     val postUpdateMessage: String = "",
     val lastCleanupSummary: String = "",
     val hasInstallPermission: Boolean = false,
-    val githubBuildStatus: String = "Unknown",
-    val manifestStatus: String = "Unknown",
-    val artifactFormat: String = "Unknown",
-    val apkAvailable: Boolean = false,
     val availableVersionCode: Int? = null,
     val checksumVerificationStatus: String = "Not verified",
-    val signingVerificationStatus: String = "Not verified",
-    val promptDecisionReason: String = "Not evaluated yet.",
-    val buildErrorDetail: String = "",
-    val buildRunUrl: String = "",
+    val signingVerificationStatus: String = "Verified against installed app on download",
     val installedCertSha256: String = "",
     val updateCertSha256: String = "",
-    val expectedCertSha256: String = "",
     val apkExtracted: Boolean? = null,
     val packageIdsMatch: Boolean? = null,
     val certificateMatches: Boolean? = null,
@@ -196,11 +103,16 @@ data class UpdateUiState(
 object UpdateConfig {
     const val REPO_OWNER = "hellogamer10"
     const val REPO_NAME = "QuizPilot"
-    const val BRANCH = "main"
+    const val TAG_PREFIX = "quizpilot-"
+    const val DISPLAY_PREFIX = "QuizPilot "
+    const val BASE_VERSION_CODE = 10
     const val STARTUP_CHECK_DELAY_MS = 4_500L
     const val AUTO_CHECK_COOLDOWN_MS = 15 * 60_000L
-    const val MANUAL_DEBOUNCE_MS = 2_500L
+    const val MANUAL_DEBOUNCE_MS = 2_000L
     const val DIAGNOSTIC_RETENTION_MS = 7 * 24 * 60 * 60_000L
+
+    private val TAG_NUMBER_REGEX = Regex("^quizpilot-(\\d+)$", RegexOption.IGNORE_CASE)
+    private val TITLE_NUMBER_REGEX = Regex("^QuizPilot\\s+(\\d+)$", RegexOption.IGNORE_CASE)
 
     val TRUSTED_HOSTS: Set<String> = setOf(
         "github.com",
@@ -209,4 +121,20 @@ object UpdateConfig {
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com"
     )
+
+    fun tagForRelease(releaseNumber: Int): String = "$TAG_PREFIX$releaseNumber"
+
+    fun displayNameForRelease(releaseNumber: Int): String = "$DISPLAY_PREFIX$releaseNumber"
+
+    fun releaseApiUrlFor(releaseNumber: Int): String =
+        "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases/tags/${tagForRelease(releaseNumber)}"
+
+    fun parseReleaseNumber(tagName: String, releaseName: String = ""): Int? {
+        val tagMatch = TAG_NUMBER_REGEX.matchEntire(tagName.trim())
+        if (tagMatch != null) {
+            return tagMatch.groupValues[1].toIntOrNull()?.takeIf { it >= 0 }
+        }
+        val titleMatch = TITLE_NUMBER_REGEX.matchEntire(releaseName.trim())
+        return titleMatch?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it >= 0 }
+    }
 }
