@@ -493,6 +493,7 @@ fun MathPilotRoot(
                             onSelectAmbiguousCandidate = viewModel::selectAmbiguousCandidate,
                             onSwitchToOnlineMode = { viewModel.setOfflineOnlyMode(false) },
                             onOpenSettings = { navigateTopLevel(Routes.SETTINGS) },
+                            onAutoSelectChange = viewModel::setAutoSelectAnswerEnabled,
                             onCopyAnswer = ::copyToClipboard,
                             onCorrectOcrExpression = viewModel::correctOcrAndSolve
                         )
@@ -516,6 +517,7 @@ fun MathPilotRoot(
                     composable(Routes.SETTINGS) {
                         SettingsScreen(
                             settings = settings,
+                            scannerSnapshot = scannerSnapshot,
                             hasOverlayPermission = hasOverlayPermission,
                             hasAccessibilityPermission = hasAccessibilityPermission,
                             isCaptureActive = scannerSnapshot.isCaptureActive,

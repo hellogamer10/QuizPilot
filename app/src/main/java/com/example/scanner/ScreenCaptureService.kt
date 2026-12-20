@@ -67,6 +67,7 @@ class ScreenCaptureService : Service() {
 
     private var scanLoopJob: Job? = null
     private var activeSolveJob: Job? = null
+    private var activeSelectionJob: Job? = null
     private var settingsJob: Job? = null
     private var snapshotJob: Job? = null
     private var diagnosticsJob: Job? = null
@@ -81,14 +82,12 @@ class ScreenCaptureService : Service() {
     private var captureDensityDpi = 320
 
     private var lastSavedSolutionKey: String? = null
-    private var lastTapSignature: String? = null
-    private var lastTapAtMillis: Long = 0L
-    private var pendingAutoClickRetries: Int = 0
     private var pendingForceScan: Boolean = false
     private var lastOcrOutput: OcrExtractionOutput? = null
     private var selectionOverlayView: SelectionOverlayView? = null
     private var selectionOverlayAttached: Boolean = false
     private var selectionJob: Job? = null
+    private lateinit var answerSelectionCoordinator: AnswerSelectionCoordinator
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -118,17 +117,102 @@ class ScreenCaptureService : Service() {
         ApiUsageTracker.attach(this)
         ensureNotificationChannel()
 
+        answerSelectionCoordinator = AnswerSelectionCoordinator(
+            gateway = object : AnswerInteractionGateway {
+                override fun isAutoSelectEnabled(): Boolean = currentSettings.autoSelectAnswerEnabled
+                override fun isAccessibilityConnected(): Boolean = AccessibilityServiceState.isConnected.value
+                override fun isQuizPilotInForeground(): Boolean = app.scannerSessionRepository.isAppInForeground
+                override fun getCurrentScreenMetrics(): ScreenMetricsSnapshot {
+                    return DisplayBoundsProvider.getScreenMetrics(this@ScreenCaptureService, captureWidth, captureHeight)
+                }
+                override fun getOverlayVisibleRectsScreen(): List<Rect> {
+                    return overlayController?.getOverlayVisibleRectsOnScreen().orEmpty()
+                }
+                override fun getExternalFocusState(): ExternalFocusState {
+                    return AccessibilityServiceState.getExternalFocusState()
+                }
+                override fun findMatchingAccessibilityOption(
+                    solution: com.example.math.MathSolveResult.Success,
+                    questionScreenRect: Rect?,
+                    overlayScreenRects: List<Rect>,
+                    preferredScreenPoint: Pair<Float, Float>?
+                ): ClickTargetInspection? {
+                    return AccessibilityServiceState.findMatchingOption(
+                        solution = solution,
+                        questionScreenRect = questionScreenRect,
+                        overlayScreenRects = overlayScreenRects,
+                        preferredScreenPoint = preferredScreenPoint
+                    )
+                }
+                override suspend fun performNodeClick(target: ClickTargetInspection): Boolean {
+                    return AccessibilityServiceState.performNodeClick(target)
+                }
+                override suspend fun performGestureTap(
+                    screenX: Float,
+                    screenY: Float,
+                    overlayScreenRects: List<Rect>
+                ): Boolean {
+                    return AccessibilityServiceState.tapAt(screenX, screenY, overlayScreenRects)
+                }
+                override fun observePostClickState(
+                    solution: com.example.math.MathSolveResult.Success,
+                    target: AnswerTargetCandidate,
+                    questionScreenRect: Rect?,
+                    overlayScreenRects: List<Rect>
+                ): PostClickWindowObservation {
+                    return AccessibilityServiceState.observePostClickState(
+                        solution = solution,
+                        target = target,
+                        questionScreenRect = questionScreenRect,
+                        overlayScreenRects = overlayScreenRects
+                    )
+                }
+                override suspend fun checkFrameChangedAfterClick(
+                    target: AnswerTargetCandidate,
+                    expectedFingerprint: String
+                ): ScreenFrameChangeResult {
+                    val reader = imageReader ?: return ScreenFrameChangeResult.UNAVAILABLE
+                    val verifyImg = runCatching { reader.acquireLatestImage() }.getOrNull()
+                        ?: return ScreenFrameChangeResult.UNAVAILABLE
+                    return try {
+                        when (frameProcessor.hasFrameChangedSinceLastScan(verifyImg)) {
+                            true -> ScreenFrameChangeResult.CHANGED
+                            false -> ScreenFrameChangeResult.UNCHANGED
+                            null -> ScreenFrameChangeResult.UNAVAILABLE
+                        }
+                    } finally {
+                        runCatching { verifyImg.close() }
+                    }
+                }
+            },
+            analysisController = analysisController,
+            onDiagnosticUpdated = { diag ->
+                app.scannerSessionRepository.updateAutoSelectDiagnostic(diag)
+            }
+        )
+
+        AccessibilityServiceState.setFocusChangedListener { focusState ->
+            if (!focusState.isExternalAppFocused || app.scannerSessionRepository.isAppInForeground) {
+                answerSelectionCoordinator.onTargetFocusLost(focusState.focusedPackage)
+                activeSelectionJob?.cancel()
+            }
+        }
+
         overlayController = FloatingOverlayController(
             context = this,
             onScanNow = { triggerSingleScan(forceScan = true, forceFresh = false) },
             onTogglePause = { togglePause() },
             onToggleOnlineOffline = { toggleOnlineOfflineMode() },
+            onToggleAutoSelect = { toggleAutoSelectFromOverlay() },
             onSelectAreaPressed = { handleSelectAreaButtonPress() },
             onEditAreaPressed = {
                 SelectionZoneManager.enterEditMode()
                 syncSelectionOverlayWindow()
             },
-            onRetryFailed = { triggerSingleScan(forceScan = true, forceFresh = true) },
+            onRetryFailed = {
+                answerSelectionCoordinator.resetFingerprintState(null)
+                triggerSingleScan(forceScan = true, forceFresh = true)
+            },
             onCloseOverlay = { stopAllAndFinish() }
         )
 
@@ -155,6 +239,7 @@ class ScreenCaptureService : Service() {
                 val intervalChanged = currentSettings.scanIntervalSeconds != settings.scanIntervalSeconds
                 val modeChanged = currentSettings.offlineOnlyMode != settings.offlineOnlyMode
                 val diagChanged = currentSettings.coordinateDiagnosticsEnabled != settings.coordinateDiagnosticsEnabled
+                val autoSelectChanged = currentSettings.autoSelectAnswerEnabled != settings.autoSelectAnswerEnabled
                 currentSettings = settings
                 app.aiProviderManager.refreshStates(settings)
                 if (diagChanged || CoordinateDiagnosticsState.enabled.value != settings.coordinateDiagnosticsEnabled) {
@@ -164,9 +249,24 @@ class ScreenCaptureService : Service() {
                 val connected = NetworkConnectivityMonitor.isConnected(this@ScreenCaptureService)
                 app.scannerSessionRepository.setModeAndConnectivity(settings.offlineOnlyMode, connected)
 
+                if (autoSelectChanged) {
+                    answerSelectionCoordinator.onAutoSelectToggled(settings.autoSelectAnswerEnabled)
+                    if (!settings.autoSelectAnswerEnabled) {
+                        activeSelectionJob?.cancel()
+                        activeSelectionJob = null
+                    }
+                } else if (!settings.autoSelectAnswerEnabled &&
+                    app.scannerSessionRepository.snapshot.value.autoSelectStatus != AutoSelectStatus.DISABLED
+                ) {
+                    answerSelectionCoordinator.onAutoSelectToggled(false)
+                }
+
                 if (modeChanged) {
                     activeSolveJob?.cancel()
                     activeSolveJob = null
+                    answerSelectionCoordinator.onAnswerInvalidated("Solver mode switched")
+                    activeSelectionJob?.cancel()
+                    activeSelectionJob = null
                     frameProcessor.resetDeduplication()
                 }
 
@@ -361,6 +461,7 @@ class ScreenCaptureService : Service() {
         super.onConfigurationChanged(newConfig)
         overlayController?.clampPositionToScreen()
         syncSelectionOverlayWindow()
+        isConfigurationChanged()
         if (mediaProjection != null) {
             val metrics = computeDisplayMetrics()
             displayWidth = metrics.rawWidth
@@ -372,12 +473,31 @@ class ScreenCaptureService : Service() {
         }
     }
 
+    private fun isConfigurationChanged() {
+        answerSelectionCoordinator.onAnswerInvalidated("Screen configuration changed")
+        activeSelectionJob?.cancel()
+        activeSelectionJob = null
+    }
+
     @Deprecated("Deprecated in Android API, retained for low-RAM devices")
     override fun onLowMemory() {
         super.onLowMemory()
         lastOcrOutput = null
         frameProcessor.release()
         app.scannerSessionRepository.trimTransientState()
+    }
+
+    private fun toggleAutoSelectFromOverlay() {
+        val nextAuto = !currentSettings.autoSelectAnswerEnabled
+        currentSettings = currentSettings.copy(autoSelectAnswerEnabled = nextAuto)
+        answerSelectionCoordinator.onAutoSelectToggled(nextAuto)
+        if (!nextAuto) {
+            activeSelectionJob?.cancel()
+            activeSelectionJob = null
+        }
+        serviceScope.launch {
+            app.settingsRepository.setAutoSelectAnswerEnabled(nextAuto)
+        }
     }
 
     private fun toggleOnlineOfflineMode() {
@@ -391,6 +511,9 @@ class ScreenCaptureService : Service() {
         )
         activeSolveJob?.cancel()
         activeSolveJob = null
+        answerSelectionCoordinator.onAnswerInvalidated("Solver mode switched")
+        activeSelectionJob?.cancel()
+        activeSelectionJob = null
         frameProcessor.resetDeduplication()
         val connected = NetworkConnectivityMonitor.isConnected(this)
         app.scannerSessionRepository.setModeAndConnectivity(nextOffline, connected)
@@ -413,9 +536,7 @@ class ScreenCaptureService : Service() {
 
         releaseCaptureResources()
         lastSavedSolutionKey = null
-        lastTapSignature = null
-        lastTapAtMillis = 0L
-        pendingAutoClickRetries = 0
+        answerSelectionCoordinator.resetFingerprintState(null)
         frameProcessor.resetDeduplication()
 
         val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -651,13 +772,19 @@ class ScreenCaptureService : Service() {
                     metrics = screenMetrics
                 )
 
-                val fresh = withContext(Dispatchers.Default) {
-                    frameProcessor.processImage(
-                        image = activeImage,
-                        forceScan = forceScan,
-                        overlayRectsInBitmap = overlayBitmapRects,
-                        selectionZone = activeZone
-                    )
+                val fresh = try {
+                    withContext(Dispatchers.Default) {
+                        frameProcessor.processImage(
+                            image = activeImage,
+                            forceScan = forceScan,
+                            overlayRectsInBitmap = overlayBitmapRects,
+                            selectionZone = activeZone
+                        )
+                    }
+                } finally {
+                    // Close image immediately after OCR so ImageReader buffers stay free for verification
+                    runCatching { activeImage.close() }
+                    image = null
                 }
                 if (!fresh.skippedDuplicate) {
                     lastOcrOutput = fresh
@@ -683,7 +810,9 @@ class ScreenCaptureService : Service() {
             // If user restricted OCR to a selection rectangle and NOTHING was found inside,
             // strictly show exact message "Answer not here" (NEVER silently fall back to full screen).
             if (activeZone != null && ocrOutput.lines.isEmpty()) {
-                pendingAutoClickRetries = 0
+                answerSelectionCoordinator.onAnswerInvalidated("No question detected inside selection area")
+                activeSelectionJob?.cancel()
+                activeSelectionJob = null
                 app.scannerSessionRepository.publishAnswerNotHere()
                 return false
             }
@@ -735,6 +864,8 @@ class ScreenCaptureService : Service() {
                     if (autoClearedTemp) {
                         syncSelectionOverlayWindow()
                     }
+                    answerSelectionCoordinator.onQuestionChanged(best.solution.fingerprint)
+
                     val highlights = outcome.candidates.map { it.solution.interpretedExpression }
                     val a11yConnected = AccessibilityServiceState.isConnected.value
                     val hintIfNoA11y = if (currentSettings.autoSelectAnswerEnabled && !a11yConnected) {
@@ -750,111 +881,64 @@ class ScreenCaptureService : Service() {
                         app.historyRepository.saveSolution(best.solution)
                     }
 
-                    if (currentSettings.autoSelectAnswerEnabled && a11yConnected) {
-                        val freshOverlayRects = overlayController?.getOverlayVisibleRectsOnScreen().orEmpty()
-                        val overlaySnap = OverlayBoundsSnapshot(
-                            rootBoundsScreen = overlayController?.getOverlayBoundsOnScreen(),
-                            visibleRectsScreen = freshOverlayRects,
-                            isVisible = overlayController?.rootContainer != null
-                        )
-                        val metricsNow = computeDisplayMetrics()
-                        val analysisMetrics = ScreenMetricsSnapshot(
-                            rawWidthPx = metricsNow.rawWidth,
-                            rawHeightPx = metricsNow.rawHeight,
-                            captureWidthPx = ocrOutput.bitmapWidth,
-                            captureHeightPx = ocrOutput.bitmapHeight,
-                            density = resources.displayMetrics.density,
-                            densityDpi = metricsNow.densityDpi
-                        )
-                        val match = withContext(Dispatchers.Default) {
-                            analysisController.resolveAnswerTarget(
-                                solution = best.solution,
-                                questionBoxInBitmap = best.boundingBox,
-                                tokens = ocrOutput.answerTokens,
-                                bitmapWidth = ocrOutput.bitmapWidth,
-                                bitmapHeight = ocrOutput.bitmapHeight,
-                                metrics = analysisMetrics,
-                                overlayBounds = overlaySnap
-                            )
-                        }
+                    if (forceFresh) {
+                        answerSelectionCoordinator.resetFingerprintState(best.solution.fingerprint)
+                    }
 
-                        var selectedLabel: String? = null
-                        if (match != null) {
-                            val tapped = AccessibilityServiceState.tapAt(
-                                screenX = match.screenX,
-                                screenY = match.screenY,
-                                overlayScreenRects = freshOverlayRects
-                            )
-                            if (tapped) {
-                                lastTapSignature = "${best.solution.interpretedExpression}=>${match.screenX.toInt() / 24},${match.screenY.toInt() / 24}"
-                                lastTapAtMillis = System.currentTimeMillis()
-                                pendingAutoClickRetries = 0
-                                selectedLabel = match.matchedText
-                            }
-                        }
+                    val selectionInput = SelectionInputSnapshot(
+                        solution = best.solution,
+                        ocrLines = ocrOutput.lines,
+                        answerTokens = ocrOutput.answerTokens,
+                        questionBoxInBitmap = best.boundingBox,
+                        bitmapWidth = ocrOutput.bitmapWidth,
+                        bitmapHeight = ocrOutput.bitmapHeight,
+                        ocrAverageConfidence = ocrOutput.averageConfidence,
+                        isOcrLowConfidence = ocrOutput.isLowConfidence,
+                        needsUserConfirmation = ocrOutput.needsUserConfirmation,
+                        hasAmbiguousOperator = ocrOutput.hasAmbiguousOperator,
+                        isAnswerValid = best.solution.answer.isNotBlank()
+                    )
 
-                        val questionScreenRect = analysisController.mapBitmapRectToScreen(
-                            bitmapRect = best.boundingBox,
-                            bitmapWidth = ocrOutput.bitmapWidth,
-                            bitmapHeight = ocrOutput.bitmapHeight,
-                            metrics = analysisMetrics
-                        )
-                        if (selectedLabel == null) {
-                            val nodeLabel = AccessibilityServiceState.findAndClickAnswerNode(
-                                solution = best.solution,
-                                questionScreenRect = questionScreenRect,
-                                overlayScreenRects = freshOverlayRects
-                            )
-                            if (nodeLabel != null) {
-                                lastTapSignature = "${best.solution.interpretedExpression}=>node:$nodeLabel"
-                                lastTapAtMillis = System.currentTimeMillis()
-                                pendingAutoClickRetries = 0
-                                selectedLabel = nodeLabel
-                            }
+                    activeSelectionJob?.cancel()
+                    val selectionOutcome = coroutineScope {
+                        val deferred = async(Dispatchers.Main.immediate) {
+                            answerSelectionCoordinator.attemptAutoSelect(selectionInput)
                         }
+                        activeSelectionJob = deferred
+                        try {
+                            deferred.await()
+                        } finally {
+                            if (activeSelectionJob === deferred) activeSelectionJob = null
+                        }
+                    }
 
-                        if (selectedLabel == null && pendingAutoClickRetries < 1) {
-                            // Perform one bounded real fallback retry without re-running API calls.
-                            pendingAutoClickRetries++
-                            delay(120L)
-                            val retryLabel = AccessibilityServiceState.findAndClickAnswerNode(
-                                solution = best.solution,
-                                questionScreenRect = questionScreenRect,
-                                overlayScreenRects = overlayController?.getOverlayVisibleRectsOnScreen().orEmpty()
-                            )
-                            if (retryLabel != null) {
-                                lastTapSignature = "${best.solution.interpretedExpression}=>retry:$retryLabel"
-                                lastTapAtMillis = System.currentTimeMillis()
-                                pendingAutoClickRetries = 0
-                                selectedLabel = retryLabel
-                            }
+                    if (selectionOutcome is AnswerSelectionOutcome.Verified) {
+                        if (currentSettings.autoCalculateFromStart) {
+                            lastSavedSolutionKey = null
+                            frameProcessor.resetDeduplication()
+                            app.scannerSessionRepository.resetForNextCalculation(selectionOutcome.selectedLabel)
+                            return true
+                        } else {
+                            app.scannerSessionRepository.publishSelectedOnly(selectionOutcome.selectedLabel)
                         }
-
-                        if (selectedLabel != null) {
-                            pendingAutoClickRetries = 0
-                            if (currentSettings.autoCalculateFromStart) {
-                                lastSavedSolutionKey = null
-                                frameProcessor.resetDeduplication()
-                                app.scannerSessionRepository.resetForNextCalculation(selectedLabel)
-                                return true
-                            } else {
-                                app.scannerSessionRepository.publishSelectedOnly(selectedLabel)
-                            }
-                        }
-                    } else {
-                        pendingAutoClickRetries = 0
                     }
                 }
                 is QuizSolverCoordinator.OcrSolveOutcome.Ambiguous -> {
-                    pendingAutoClickRetries = 0
+                    answerSelectionCoordinator.onAnswerInvalidated("Multiple ambiguous questions on screen")
+                    activeSelectionJob?.cancel()
+                    activeSelectionJob = null
                     app.scannerSessionRepository.publishAmbiguousCandidates(outcome.candidates)
                 }
                 is QuizSolverCoordinator.OcrSolveOutcome.Failed -> {
-                    pendingAutoClickRetries = 0
+                    answerSelectionCoordinator.onAnswerInvalidated(outcome.failure.reason)
+                    activeSelectionJob?.cancel()
+                    activeSelectionJob = null
                     app.scannerSessionRepository.publishTypedFailure(outcome.failure)
                 }
                 QuizSolverCoordinator.OcrSolveOutcome.NoQuestion -> {
-                    pendingAutoClickRetries = 0
+                    answerSelectionCoordinator.onAnswerInvalidated("No question detected on screen")
+                    activeSelectionJob?.cancel()
+                    activeSelectionJob = null
                     if (activeZone != null) {
                         app.scannerSessionRepository.publishAnswerNotHere()
                     } else {
@@ -910,6 +994,8 @@ class ScreenCaptureService : Service() {
             scanLoopJob = null
             activeSolveJob?.cancel()
             activeSolveJob = null
+            activeSelectionJob?.cancel()
+            activeSelectionJob = null
             frameProcessor.release()
             app.scannerSessionRepository.setCaptureActive(active = true, paused = true)
         } else {
@@ -932,6 +1018,8 @@ class ScreenCaptureService : Service() {
         scanLoopJob = null
         activeSolveJob?.cancel()
         activeSolveJob = null
+        activeSelectionJob?.cancel()
+        activeSelectionJob = null
         overlayController?.hide()
         removeSelectionOverlayWindow()
         app.scannerSessionRepository.setOverlayVisible(false)
@@ -1028,8 +1116,10 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onDestroy() {
+        AccessibilityServiceState.setFocusChangedListener(null)
         scanLoopJob?.cancel()
         activeSolveJob?.cancel()
+        activeSelectionJob?.cancel()
         settingsJob?.cancel()
         snapshotJob?.cancel()
         selectionJob?.cancel()

@@ -233,3 +233,147 @@ object DisplayBoundsProvider {
         return snapshot
     }
 }
+
+/**
+ * Pure, orientation- and density-aware coordinate conversions between:
+ * - Capture bitmap coordinates ([bitmapWidth] x [bitmapHeight])
+ * - Physical screen coordinates ([ScreenMetricsSnapshot.rawWidthPx] x [ScreenMetricsSnapshot.rawHeightPx])
+ * - Target window coordinates (relative to [windowBoundsScreen])
+ * - Density-independent coordinates (`dp` using [ScreenMetricsSnapshot.density])
+ *
+ * Overlay bounds are never used as an origin or reference frame for any of these conversions.
+ */
+object CoordinateConverter {
+
+    fun isOrientationCompatible(
+        bitmapWidth: Int,
+        bitmapHeight: Int,
+        metrics: ScreenMetricsSnapshot,
+        tolerance: Float = 0.18f
+    ): Boolean {
+        if (bitmapWidth <= 0 || bitmapHeight <= 0 || metrics.rawWidthPx <= 0 || metrics.rawHeightPx <= 0) {
+            return false
+        }
+        val bitmapLandscape = bitmapWidth > bitmapHeight
+        val screenLandscape = metrics.rawWidthPx > metrics.rawHeightPx
+        if (bitmapWidth != bitmapHeight && metrics.rawWidthPx != metrics.rawHeightPx && bitmapLandscape != screenLandscape) {
+            return false
+        }
+        val bmpAspect = bitmapWidth.toFloat() / bitmapHeight.toFloat()
+        val scrAspect = metrics.rawWidthPx.toFloat() / metrics.rawHeightPx.toFloat()
+        return kotlin.math.abs(bmpAspect - scrAspect) <= tolerance
+    }
+
+    fun bitmapRectToScreenRect(
+        bitmapRect: Rect?,
+        bitmapWidth: Int,
+        bitmapHeight: Int,
+        metrics: ScreenMetricsSnapshot
+    ): Rect? {
+        val box = bitmapRect ?: return null
+        if (!isOrientationCompatible(bitmapWidth, bitmapHeight, metrics)) return null
+        val sx = metrics.rawWidthPx.toFloat() / bitmapWidth.toFloat()
+        val sy = metrics.rawHeightPx.toFloat() / bitmapHeight.toFloat()
+        val left = (box.left * sx).toInt().coerceIn(0, metrics.rawWidthPx)
+        val top = (box.top * sy).toInt().coerceIn(0, metrics.rawHeightPx)
+        val right = (box.right * sx).toInt().coerceIn(0, metrics.rawWidthPx)
+        val bottom = (box.bottom * sy).toInt().coerceIn(0, metrics.rawHeightPx)
+        return if (right > left && bottom > top) Rect(left, top, right, bottom) else null
+    }
+
+    fun bitmapPointToScreenPoint(
+        bitmapX: Float,
+        bitmapY: Float,
+        bitmapWidth: Int,
+        bitmapHeight: Int,
+        metrics: ScreenMetricsSnapshot
+    ): Pair<Float, Float>? {
+        if (!bitmapX.isFinite() || !bitmapY.isFinite()) return null
+        if (!isOrientationCompatible(bitmapWidth, bitmapHeight, metrics)) return null
+        val sx = metrics.rawWidthPx.toFloat() / bitmapWidth.toFloat()
+        val sy = metrics.rawHeightPx.toFloat() / bitmapHeight.toFloat()
+        val screenX = (bitmapX * sx).coerceIn(0f, (metrics.rawWidthPx - 1).coerceAtLeast(0).toFloat())
+        val screenY = (bitmapY * sy).coerceIn(0f, (metrics.rawHeightPx - 1).coerceAtLeast(0).toFloat())
+        return screenX to screenY
+    }
+
+    fun screenRectToWindowRect(screenRect: Rect, windowBoundsScreen: Rect?): Rect {
+        val win = windowBoundsScreen ?: return Rect(screenRect)
+        return Rect(
+            screenRect.left - win.left,
+            screenRect.top - win.top,
+            screenRect.right - win.left,
+            screenRect.bottom - win.top
+        )
+    }
+
+    fun windowRectToScreenRect(windowRect: Rect, windowBoundsScreen: Rect?): Rect {
+        val win = windowBoundsScreen ?: return Rect(windowRect)
+        return Rect(
+            windowRect.left + win.left,
+            windowRect.top + win.top,
+            windowRect.right + win.left,
+            windowRect.bottom + win.top
+        )
+    }
+
+    fun screenPointToWindowPoint(screenX: Float, screenY: Float, windowBoundsScreen: Rect?): Pair<Float, Float> {
+        val win = windowBoundsScreen ?: return screenX to screenY
+        return (screenX - win.left.toFloat()) to (screenY - win.top.toFloat())
+    }
+
+    fun screenPxToDp(px: Float, density: Float): Float {
+        val d = density.takeIf { it.isFinite() && it > 0f } ?: 1f
+        return px / d
+    }
+
+    fun dpToScreenPx(dp: Float, density: Float): Float {
+        val d = density.takeIf { it.isFinite() && it > 0f } ?: 1f
+        return dp * d
+    }
+
+    fun screenPointToDpPoint(screenX: Float, screenY: Float, metrics: ScreenMetricsSnapshot): Pair<Float, Float> {
+        return screenPxToDp(screenX, metrics.density) to screenPxToDp(screenY, metrics.density)
+    }
+
+    fun screenRectToDpRect(screenRect: Rect, metrics: ScreenMetricsSnapshot): RectF {
+        val d = metrics.density.takeIf { it.isFinite() && it > 0f } ?: 1f
+        return RectF(
+            screenRect.left / d,
+            screenRect.top / d,
+            screenRect.right / d,
+            screenRect.bottom / d
+        )
+    }
+}
+
+enum class AutoSelectStatus(val label: String) {
+    DISABLED("Off"),
+    NEEDS_PERMISSION("Needs A11y"),
+    READY("Ready"),
+    AWAITING_VERIFICATION("Waiting Verification"),
+    SELECTING("Selecting"),
+    VERIFYING("Verifying"),
+    VERIFIED("Verified"),
+    CANCELLED("Cancelled"),
+    FAILED("Failed")
+}
+
+data class AnswerSelectionDiagnostic(
+    val status: AutoSelectStatus = AutoSelectStatus.READY,
+    val questionFingerprint: String = "",
+    val answerText: String = "",
+    val targetScreenCoords: String = "",
+    val targetWindowCoords: String = "",
+    val targetDpCoords: String = "",
+    val targetScreenX: Float = Float.NaN,
+    val targetScreenY: Float = Float.NaN,
+    val targetScreenBounds: Rect? = null,
+    val targetPackageName: String? = null,
+    val attemptCount: Int = 0,
+    val attemptResult: String = "NOT_ATTEMPTED",
+    val verificationResult: String = "NOT_VERIFIED",
+    val failureReason: String? = null,
+    val timestampMillis: Long = System.currentTimeMillis()
+)
+

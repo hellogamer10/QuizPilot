@@ -36,7 +36,9 @@ data class ScannerUiSnapshot(
     val lastOcrConfidence: Float? = null,
     val lastOcrWarning: String? = null,
     val activeSelectionMode: SelectionMode = SelectionMode.NONE,
-    val needsQuestionConfirmation: Boolean = false
+    val needsQuestionConfirmation: Boolean = false,
+    val autoSelectStatus: AutoSelectStatus = AutoSelectStatus.READY,
+    val autoSelectDiagnostic: AnswerSelectionDiagnostic = AnswerSelectionDiagnostic()
 )
 
 /**
@@ -127,7 +129,7 @@ class ScannerSessionRepository {
                 ambiguousCandidates = emptyList(),
                 detectedHighlights = emptyList(),
                 lastSelectedAnswer = selectedAnswer,
-                statusDetail = "Selected \"$selectedAnswer\" — calculating next from start...",
+                statusDetail = "Verified \"$selectedAnswer\" — calculating next from start...",
                 lastScanAtMillis = System.currentTimeMillis()
             )
         }
@@ -137,7 +139,16 @@ class ScannerSessionRepository {
         _snapshot.update {
             it.copy(
                 lastSelectedAnswer = selectedAnswer,
-                statusDetail = "Selected \"$selectedAnswer\" on screen."
+                statusDetail = "Verified selection \"$selectedAnswer\" on screen."
+            )
+        }
+    }
+
+    fun updateAutoSelectDiagnostic(diagnostic: AnswerSelectionDiagnostic) {
+        _snapshot.update {
+            it.copy(
+                autoSelectStatus = diagnostic.status,
+                autoSelectDiagnostic = diagnostic
             )
         }
     }

@@ -88,6 +88,7 @@ fun ScannerScreen(
     onSelectAmbiguousCandidate: (QuestionCandidate) -> Unit = {},
     onSwitchToOnlineMode: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
+    onAutoSelectChange: (Boolean) -> Unit = {},
     onCopyAnswer: (String) -> Unit,
     onCorrectOcrExpression: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -125,9 +126,10 @@ fun ScannerScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             val autoSelectSummary = when {
-                                autoSelectEnabled && hasAccessibilityPermission -> "Auto-select ON"
-                                autoSelectEnabled -> "Auto-select needs Accessibility"
-                                else -> "Auto-select OFF"
+                                autoSelectEnabled && hasAccessibilityPermission ->
+                                    "Auto-Select ON (${scannerSnapshot.autoSelectStatus.label})"
+                                autoSelectEnabled -> "Auto-Select needs A11y"
+                                else -> "Auto-Select OFF"
                             }
                             Text(
                                 text = "Interval: ${scanIntervalSeconds}s • $autoSelectSummary",
@@ -521,6 +523,19 @@ fun ScannerScreen(
             }
         }
 
+        item(key = "auto_select_control") {
+            AutoSelectDiagnosticsCard(
+                autoSelectEnabled = autoSelectEnabled,
+                hasAccessibilityPermission = hasAccessibilityPermission,
+                snapshot = scannerSnapshot,
+                onAutoSelectChange = onAutoSelectChange,
+                onRequestAccessibilityPermission = onRequestAccessibilityPermission,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 640.dp)
+            )
+        }
+
         item(key = "permissions_info") {
             Card(
                 modifier = Modifier
@@ -619,6 +634,177 @@ fun ScannerScreen(
                                 stringResource(R.string.scanner_accessibility_grant)
                             }
                         )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AutoSelectDiagnosticsCard(
+    autoSelectEnabled: Boolean,
+    hasAccessibilityPermission: Boolean,
+    snapshot: ScannerUiSnapshot,
+    onAutoSelectChange: (Boolean) -> Unit,
+    onRequestAccessibilityPermission: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val diag = snapshot.autoSelectDiagnostic
+    val effectiveStatus = when {
+        !autoSelectEnabled -> com.example.scanner.AutoSelectStatus.DISABLED
+        !hasAccessibilityPermission -> com.example.scanner.AutoSelectStatus.NEEDS_PERMISSION
+        else -> snapshot.autoSelectStatus
+    }
+    val statusBg = when (effectiveStatus) {
+        com.example.scanner.AutoSelectStatus.VERIFIED -> MaterialTheme.colorScheme.tertiaryContainer
+        com.example.scanner.AutoSelectStatus.FAILED -> MaterialTheme.colorScheme.errorContainer
+        com.example.scanner.AutoSelectStatus.CANCELLED,
+        com.example.scanner.AutoSelectStatus.AWAITING_VERIFICATION,
+        com.example.scanner.AutoSelectStatus.NEEDS_PERMISSION -> MaterialTheme.colorScheme.secondaryContainer
+        else -> MaterialTheme.colorScheme.surfaceVariant
+    }
+    val statusFg = when (effectiveStatus) {
+        com.example.scanner.AutoSelectStatus.VERIFIED -> MaterialTheme.colorScheme.onTertiaryContainer
+        com.example.scanner.AutoSelectStatus.FAILED -> MaterialTheme.colorScheme.onErrorContainer
+        com.example.scanner.AutoSelectStatus.CANCELLED,
+        com.example.scanner.AutoSelectStatus.AWAITING_VERIFICATION,
+        com.example.scanner.AutoSelectStatus.NEEDS_PERMISSION -> MaterialTheme.colorScheme.onSecondaryContainer
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    Card(
+        modifier = modifier.testTag("auto_select_control_card"),
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Auto Select & Click Verification",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Taps verified options only and confirms selection before advancing.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                androidx.compose.material3.Switch(
+                    checked = autoSelectEnabled,
+                    onCheckedChange = onAutoSelectChange,
+                    modifier = Modifier.testTag("scanner_auto_select_switch")
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = statusBg,
+                    modifier = Modifier.testTag("scanner_auto_select_status")
+                ) {
+                    Text(
+                        text = "Status: ${effectiveStatus.label}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = statusFg,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+                if (autoSelectEnabled && !hasAccessibilityPermission) {
+                    TextButton(
+                        onClick = onRequestAccessibilityPermission,
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                    ) {
+                        Text("Enable A11y")
+                    }
+                }
+            }
+
+            if (diag.questionFingerprint.isNotBlank() ||
+                diag.answerText.isNotBlank() ||
+                diag.failureReason != null
+            ) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("scanner_auto_select_diagnostics")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "Selection Diagnostics",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        if (diag.questionFingerprint.isNotBlank()) {
+                            Text(
+                                text = "Fingerprint: ${diag.questionFingerprint.take(18)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = MonoFontFamily,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (diag.answerText.isNotBlank()) {
+                            Text(
+                                text = "Answer: ${diag.answerText}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        if (diag.targetScreenCoords.isNotBlank()) {
+                            Text(
+                                text = "Screen: ${diag.targetScreenCoords}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = MonoFontFamily,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (diag.targetWindowCoords.isNotBlank()) {
+                            Text(
+                                text = "Window: ${diag.targetWindowCoords}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = MonoFontFamily,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (diag.targetDpCoords.isNotBlank()) {
+                            Text(
+                                text = "DP: ${diag.targetDpCoords}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = MonoFontFamily,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Text(
+                            text = "Attempt: ${diag.attemptResult} (${diag.attemptCount}) • Verify: ${diag.verificationResult}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        diag.failureReason?.let { reason ->
+                            Text(
+                                text = "Reason: $reason",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
                     }
                 }
             }

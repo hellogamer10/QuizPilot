@@ -20,7 +20,9 @@ data class AnswerMatch(
     val captureRect: Rect,
     val screenX: Float,
     val screenY: Float,
-    val score: Int
+    val score: Int,
+    val screenBounds: Rect = Rect(),
+    val hasAmbiguousRunnerUp: Boolean = false
 )
 
 data class TargetAnswerSpec(
@@ -71,10 +73,14 @@ object AnswerOptionFinder {
             return null
         }
 
-        // Revalidate aspect ratio to reject stale frames after orientation/screen rotation
-        val bitmapAspect = bitmapWidth.toFloat() / bitmapHeight.toFloat()
-        val screenAspect = screenWidth.toFloat() / screenHeight.toFloat()
-        if (abs(bitmapAspect - screenAspect) > 0.18f) {
+        val metrics = ScreenMetricsSnapshot(
+            rawWidthPx = screenWidth,
+            rawHeightPx = screenHeight,
+            captureWidthPx = bitmapWidth,
+            captureHeightPx = bitmapHeight
+        )
+        // Revalidate aspect ratio & orientation to reject stale frames after orientation/screen rotation
+        if (!CoordinateConverter.isOrientationCompatible(bitmapWidth, bitmapHeight, metrics)) {
             return null
         }
 
@@ -82,12 +88,19 @@ object AnswerOptionFinder {
         val scaleX = screenWidth.toFloat() / bitmapWidth.toFloat()
         val scaleY = screenHeight.toFloat() / bitmapHeight.toFloat()
 
-        var bestMatch: AnswerMatch? = null
+        val candidates = ArrayList<AnswerMatch>()
 
         for (token in tokens) {
             val box = token.boundingBox ?: continue
             if (box.width() <= 2 || box.height() <= 2) continue
             if (isOverlappingQuestion(box, questionBox)) continue
+
+            val screenBounds = CoordinateConverter.bitmapRectToScreenRect(
+                bitmapRect = box,
+                bitmapWidth = bitmapWidth,
+                bitmapHeight = bitmapHeight,
+                metrics = metrics
+            ) ?: continue
 
             val screenX = (box.centerX() * scaleX).coerceIn(0f, screenWidth.toFloat())
             val screenY = (box.centerY() * scaleY).coerceIn(0f, screenHeight.toFloat())
@@ -142,19 +155,29 @@ object AnswerOptionFinder {
             val relHeight = box.height().toFloat() / bitmapHeight.toFloat()
             if (relHeight in 0.014f..0.18f) score += 15
 
-            val candidate = AnswerMatch(
-                matchedText = token.text.trim(),
-                captureRect = box,
-                screenX = screenX,
-                screenY = screenY,
-                score = score
-            )
-            if (candidate.score > 0 && (bestMatch == null || candidate.score > bestMatch.score)) {
-                bestMatch = candidate
+            if (score > 0) {
+                candidates.add(
+                    AnswerMatch(
+                        matchedText = token.text.trim(),
+                        captureRect = Rect(box),
+                        screenX = screenX,
+                        screenY = screenY,
+                        score = score,
+                        screenBounds = screenBounds
+                    )
+                )
             }
         }
 
-        return bestMatch
+        if (candidates.isEmpty()) return null
+        val sorted = candidates.sortedByDescending { it.score }
+        val best = sorted.first()
+        val distinctRunnerUp = sorted.drop(1).firstOrNull { other ->
+            !Rect.intersects(best.screenBounds, other.screenBounds)
+        }
+        val ambiguousTie = distinctRunnerUp != null &&
+            (best.score - distinctRunnerUp.score) <= 2
+        return best.copy(hasAmbiguousRunnerUp = ambiguousTie)
     }
 
     private fun isInsideAnyOverlayRect(x: Int, y: Int, rects: List<Rect>): Boolean {

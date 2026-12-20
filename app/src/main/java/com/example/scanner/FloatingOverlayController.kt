@@ -88,6 +88,7 @@ internal class FloatingOverlayController(
     private val onScanNow: () -> Unit,
     private val onTogglePause: () -> Unit,
     private val onToggleOnlineOffline: () -> Unit = {},
+    private val onToggleAutoSelect: () -> Unit = {},
     private val onSelectAreaPressed: () -> Unit = {},
     private val onEditAreaPressed: () -> Unit = {},
     private val onRetryFailed: () -> Unit = {},
@@ -141,6 +142,8 @@ internal class FloatingOverlayController(
     internal var pillRetryButton: TextView? = null
         private set
     internal var pillAreaButton: TextView? = null
+        private set
+    internal var pillAutoSelectButton: TextView? = null
         private set
     internal var pillDismissButton: ImageButton? = null
         private set
@@ -717,6 +720,12 @@ internal class FloatingOverlayController(
         }
         pillAreaButton = areaEditBtn
         actionRow.addView(areaEditBtn)
+
+        val autoSelectChip = makePopupActionChip(CTRL_PILL_AUTO_SELECT, "Auto", "#34D399") {
+            onToggleAutoSelect()
+        }
+        pillAutoSelectButton = autoSelectChip
+        actionRow.addView(autoSelectChip)
 
         actionRow.addView(View(context).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
@@ -1403,6 +1412,22 @@ internal class FloatingOverlayController(
             if (snapshot.isPaused) R.string.scanner_resume else R.string.scanner_pause
         )
 
+        pillAutoSelectButton?.let { autoBtn ->
+            val (labelTxt, colorHex) = when (snapshot.autoSelectStatus) {
+                AutoSelectStatus.DISABLED -> "Auto:OFF" to "#94A3B8"
+                AutoSelectStatus.NEEDS_PERMISSION -> "Auto:A11y" to "#FBBF24"
+                AutoSelectStatus.VERIFIED -> "Auto:OK" to "#34D399"
+                AutoSelectStatus.FAILED -> "Auto:Fail" to "#F87171"
+                AutoSelectStatus.CANCELLED -> "Auto:Stop" to "#FBBF24"
+                AutoSelectStatus.SELECTING, AutoSelectStatus.VERIFYING -> "Auto:..." to "#60A5FA"
+                else -> "Auto:ON" to "#34D399"
+            }
+            if (autoBtn.text?.toString() != labelTxt) {
+                autoBtn.text = labelTxt
+            }
+            autoBtn.setTextColor(Color.parseColor(colorHex))
+        }
+
         if (isCollapsed) return
 
         val result = snapshot.latestResult
@@ -1486,6 +1511,7 @@ internal class FloatingOverlayController(
         snapshot.lastOcrConfidence?.let { conf ->
             badgeParts += "OCR ${(conf * 100f).roundToInt()}%"
         }
+        badgeParts += "AUTO ${snapshot.autoSelectStatus.label.uppercase()}"
         if (result.fromCache) badgeParts += "CACHED"
         pillBadgeText?.text = badgeParts.joinToString(" • ")
         pillBadgeText?.visibility = if (badgeParts.isNotEmpty()) View.VISIBLE else View.GONE
@@ -1497,8 +1523,19 @@ internal class FloatingOverlayController(
         pillAnswerText?.text = "= ${result.answer}"
         pillAnswerText?.setTextColor(Color.parseColor("#34D399"))
 
-        if (!snapshot.lastOcrWarning.isNullOrBlank()) {
-            pillWarningText?.text = snapshot.lastOcrWarning
+        val autoDiagWarning = snapshot.autoSelectDiagnostic.failureReason
+            ?.takeIf {
+                snapshot.autoSelectStatus == AutoSelectStatus.FAILED ||
+                    snapshot.autoSelectStatus == AutoSelectStatus.CANCELLED ||
+                    snapshot.autoSelectStatus == AutoSelectStatus.AWAITING_VERIFICATION
+            }
+        val combinedWarning = listOfNotNull(
+            snapshot.lastOcrWarning?.takeIf { it.isNotBlank() },
+            autoDiagWarning
+        ).joinToString("\n").takeIf { it.isNotBlank() }
+
+        if (combinedWarning != null) {
+            pillWarningText?.text = combinedWarning
             pillWarningText?.visibility = View.VISIBLE
         } else {
             pillWarningText?.visibility = View.GONE
@@ -1513,7 +1550,9 @@ internal class FloatingOverlayController(
             pillCopyExpButton?.visibility = View.GONE
         }
         pillCopyButton?.visibility = View.VISIBLE
-        pillRetryButton?.visibility = if (snapshot.needsQuestionConfirmation) View.VISIBLE else View.GONE
+        pillRetryButton?.visibility = if (snapshot.needsQuestionConfirmation ||
+            snapshot.autoSelectStatus == AutoSelectStatus.FAILED
+        ) View.VISIBLE else View.GONE
         pillContainer?.visibility = View.VISIBLE
         syncPopupMaxHeight()
     }
@@ -1596,6 +1635,7 @@ internal class FloatingOverlayController(
         pillEditQButton = null
         pillRetryButton = null
         pillAreaButton = null
+        pillAutoSelectButton = null
         pillDismissButton = null
     }
 
@@ -1712,6 +1752,7 @@ internal class FloatingOverlayController(
         CTRL_PILL_EDIT_Q -> pillEditQButton
         CTRL_PILL_RETRY -> pillRetryButton
         CTRL_PILL_EDIT_AREA -> pillAreaButton
+        CTRL_PILL_AUTO_SELECT -> pillAutoSelectButton
         CTRL_PILL_DISMISS -> pillDismissButton
         else -> null
     }
@@ -1738,6 +1779,7 @@ internal class FloatingOverlayController(
         const val CTRL_PILL_EDIT_Q = "overlay_pill_edit_q"
         const val CTRL_PILL_RETRY = "overlay_pill_retry"
         const val CTRL_PILL_EDIT_AREA = "overlay_pill_edit_area"
+        const val CTRL_PILL_AUTO_SELECT = "overlay_pill_auto_select"
         const val CTRL_PILL_DISMISS = "overlay_pill_dismiss"
     }
 }

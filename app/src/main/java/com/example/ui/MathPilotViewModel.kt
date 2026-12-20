@@ -305,6 +305,18 @@ class MathPilotViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun setAutoSelectAnswerEnabled(enabled: Boolean) {
+        val currentDiag = scannerRepo.snapshot.value.autoSelectDiagnostic
+        scannerRepo.updateAutoSelectDiagnostic(
+            currentDiag.copy(
+                status = when {
+                    !enabled -> com.example.scanner.AutoSelectStatus.DISABLED
+                    com.example.scanner.AccessibilityServiceState.isConnected.value -> com.example.scanner.AutoSelectStatus.READY
+                    else -> com.example.scanner.AutoSelectStatus.NEEDS_PERMISSION
+                },
+                failureReason = if (!enabled) "Auto Select disabled by user" else null,
+                timestampMillis = System.currentTimeMillis()
+            )
+        )
         viewModelScope.launch { settingsRepo.setAutoSelectAnswerEnabled(enabled) }
     }
 

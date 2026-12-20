@@ -22,17 +22,11 @@ class ScreenAnalysisController {
         bitmapHeight: Int,
         metrics: ScreenMetricsSnapshot
     ): Rect? {
-        val box = bitmapRect ?: return null
-        if (bitmapWidth <= 0 || bitmapHeight <= 0 || metrics.rawWidthPx <= 0 || metrics.rawHeightPx <= 0) {
-            return null
-        }
-        val sx = metrics.rawWidthPx.toFloat() / bitmapWidth.toFloat()
-        val sy = metrics.rawHeightPx.toFloat() / bitmapHeight.toFloat()
-        return Rect(
-            (box.left * sx).toInt().coerceIn(0, metrics.rawWidthPx),
-            (box.top * sy).toInt().coerceIn(0, metrics.rawHeightPx),
-            (box.right * sx).toInt().coerceIn(0, metrics.rawWidthPx),
-            (box.bottom * sy).toInt().coerceIn(0, metrics.rawHeightPx)
+        return CoordinateConverter.bitmapRectToScreenRect(
+            bitmapRect = bitmapRect,
+            bitmapWidth = bitmapWidth,
+            bitmapHeight = bitmapHeight,
+            metrics = metrics
         )
     }
 

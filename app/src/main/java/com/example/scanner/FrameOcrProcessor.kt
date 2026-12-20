@@ -286,6 +286,22 @@ internal class FrameOcrProcessor {
         return hash
     }
 
+    fun hasFrameChangedSinceLastScan(image: Image): Boolean? {
+        val baseline = lastFrameFingerprint ?: return null
+        val plane = image.planes.firstOrNull() ?: return null
+        val width = image.width
+        val height = image.height
+        if (width <= 0 || height <= 0) return null
+        val current = computeFingerprint(
+            buffer = plane.buffer,
+            width = width,
+            height = height,
+            pixelStride = plane.pixelStride,
+            rowStride = plane.rowStride
+        )
+        return current != baseline
+    }
+
     private fun extractStructuredOcr(
         visionText: Text,
         bitmapWidth: Int,

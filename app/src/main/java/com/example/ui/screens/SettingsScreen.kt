@@ -52,6 +52,7 @@ import com.example.updater.UpdateUiState
 @Composable
 fun SettingsScreen(
     settings: AppSettings,
+    scannerSnapshot: com.example.scanner.ScannerUiSnapshot = com.example.scanner.ScannerUiSnapshot(),
     hasOverlayPermission: Boolean,
     hasAccessibilityPermission: Boolean,
     isCaptureActive: Boolean,
@@ -282,6 +283,44 @@ fun SettingsScreen(
                             stringResource(R.string.scanner_accessibility_grant)
                         }
                     )
+                }
+                val diag = scannerSnapshot.autoSelectDiagnostic
+                val effectiveStatus = when {
+                    !settings.autoSelectAnswerEnabled -> com.example.scanner.AutoSelectStatus.DISABLED
+                    !hasAccessibilityPermission -> com.example.scanner.AutoSelectStatus.NEEDS_PERMISSION
+                    else -> scannerSnapshot.autoSelectStatus
+                }
+                androidx.compose.material3.Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_auto_select_diagnostics")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Text(
+                            text = "Auto-Select Status: ${effectiveStatus.label}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        if (diag.questionFingerprint.isNotBlank()) {
+                            Text(
+                                text = "Last fingerprint: ${diag.questionFingerprint.take(16)} • Attempt: ${diag.attemptResult} • Verify: ${diag.verificationResult}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        diag.failureReason?.let { reason ->
+                            Text(
+                                text = "Reason: $reason",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
                 }
             }
         }
