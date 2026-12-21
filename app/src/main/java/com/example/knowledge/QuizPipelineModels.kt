@@ -1,7 +1,6 @@
 package com.example.knowledge
 
 import android.graphics.Rect
-import com.example.math.ComplexValue
 import com.example.math.MathNormalizer
 import kotlin.math.abs
 import kotlin.math.max

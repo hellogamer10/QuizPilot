@@ -39,9 +39,10 @@ data class TargetAnswerSpec(
  */
 object AnswerOptionFinder {
 
-    private val OPTION_PREFIX = Regex("""^(?:\(?([A-Da-d])\s*[.):\]]\s*|([A-Da-d])\s+(?=[+\-−]?\d))""")
-    private val LEADING_LETTER_CAPTURE = Regex("""^\(?([A-Da-d])\s*[.):\]]\s*""")
-    private val NUMERIC_PREFIX = Regex("""^[1-4]\)\s+""")
+    private val OPTION_PREFIX = Regex("""^(?:\(?([A-Da-d])\s*[.):\]=]\s*|([A-Da-d])\s+(?=[+\-−]?\d))""")
+    private val LEADING_LETTER_CAPTURE = Regex("""^\(?([A-Da-d])\s*[.):\]=]\s*""")
+    private val NUMERIC_PREFIX = Regex("""^(?:\(?([1-4])\s*[):\]=]\s*|([1-4])\.\s+)""")
+    private val ANY_OPTION_LABEL_CAPTURE = Regex("""^(?:\(?([A-Da-d])\s*[.):\]=]\s*|\(?([1-4])\s*[):\]=]\s*|([1-4])\.\s+)""")
     private val EQUALS_PREFIX = Regex("""^=\s*""")
     private val SURROUNDING_BRACKETS = Regex("""^[\[(\{]|[\])\}.,]$""")
     private val QUESTION_NUMBER_MARKER = Regex("""^\d{1,2}\.$""")
@@ -190,6 +191,27 @@ object AnswerOptionFinder {
     fun extractOptionLetter(text: String): String? {
         val m = LEADING_LETTER_CAPTURE.find(text.trim()) ?: return null
         return m.groupValues[1].uppercase().takeIf { it.isNotEmpty() }
+    }
+
+    fun extractOptionLabel(text: String): String? {
+        val m = ANY_OPTION_LABEL_CAPTURE.find(text.trim()) ?: return null
+        return sequenceOf(1, 2, 3)
+            .mapNotNull { idx -> m.groupValues.getOrNull(idx)?.takeIf { it.isNotEmpty() } }
+            .firstOrNull()
+            ?.uppercase()
+    }
+
+    fun countDistinctOptionCandidates(tokens: List<OcrBoxedText>, questionBox: Rect?): Int {
+        val seenLabels = HashSet<String>()
+        for (token in tokens) {
+            val box = token.boundingBox
+            if (box != null && isOverlappingQuestion(box, questionBox)) continue
+            val lbl = extractOptionLabel(token.text)
+            if (lbl != null) {
+                seenLabels.add(lbl)
+            }
+        }
+        return seenLabels.size
     }
 
     fun buildTargetSpec(solution: MathSolveResult.Success): TargetAnswerSpec? {

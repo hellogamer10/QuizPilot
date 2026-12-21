@@ -16,6 +16,7 @@ data class AppSettings(
     val saveHistoryEnabled: Boolean = true,
     val autoSelectAnswerEnabled: Boolean = true,
     val autoCalculateFromStart: Boolean = true,
+    val autoDismissPopupAfterSelection: Boolean = true,
     val offlineOnlyMode: Boolean = false,
     val angleUnitDegrees: Boolean = true,
     val selectedSubject: SubjectCategory = SubjectCategory.AUTO,

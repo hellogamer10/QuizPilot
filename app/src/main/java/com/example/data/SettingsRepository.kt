@@ -24,6 +24,7 @@ class SettingsRepository(private val context: Context) {
         val SAVE_HISTORY = booleanPreferencesKey("save_history")
         val AUTO_SELECT_ANSWER = booleanPreferencesKey("auto_select_answer")
         val AUTO_CALC_FROM_START = booleanPreferencesKey("auto_calc_from_start")
+        val AUTO_DISMISS_POPUP_AFTER_SELECT = booleanPreferencesKey("auto_dismiss_popup_after_select")
         val OFFLINE_ONLY_MODE = booleanPreferencesKey("offline_only_mode")
         val ANGLE_UNIT_DEGREES = booleanPreferencesKey("angle_unit_degrees")
         val SELECTED_SUBJECT = stringPreferencesKey("selected_subject")
@@ -56,6 +57,7 @@ class SettingsRepository(private val context: Context) {
             saveHistoryEnabled = prefs[Keys.SAVE_HISTORY] ?: true,
             autoSelectAnswerEnabled = prefs[Keys.AUTO_SELECT_ANSWER] ?: true,
             autoCalculateFromStart = prefs[Keys.AUTO_CALC_FROM_START] ?: true,
+            autoDismissPopupAfterSelection = prefs[Keys.AUTO_DISMISS_POPUP_AFTER_SELECT] ?: true,
             offlineOnlyMode = prefs[Keys.OFFLINE_ONLY_MODE] ?: false,
             angleUnitDegrees = prefs[Keys.ANGLE_UNIT_DEGREES] ?: true,
             selectedSubject = subject,
@@ -101,6 +103,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setAutoCalculateFromStart(enabled: Boolean) {
         context.quizPilotDataStore.edit { it[Keys.AUTO_CALC_FROM_START] = enabled }
+    }
+
+    suspend fun setAutoDismissPopupAfterSelection(enabled: Boolean) {
+        context.quizPilotDataStore.edit { it[Keys.AUTO_DISMISS_POPUP_AFTER_SELECT] = enabled }
     }
 
     suspend fun setOfflineOnlyMode(enabled: Boolean) {

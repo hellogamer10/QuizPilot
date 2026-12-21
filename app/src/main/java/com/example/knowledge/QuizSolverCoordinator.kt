@@ -579,11 +579,17 @@ object QuizSolverCoordinator {
 
     private fun matchMcqOptionByTextOrValue(answer: String, options: List<QuizOption>): QuizOption? {
         if (options.isEmpty()) return null
-        val ansLower = answer.trim().lowercase()
+        val ansTrimmed = answer.trim()
+        val ansLower = ansTrimmed.lowercase()
         val rhs = ansLower.substringAfter('=').trim()
-        return options.firstOrNull { opt ->
+        val direct = options.firstOrNull { opt ->
             val o = opt.text.trim().lowercase()
             o == ansLower || o == rhs || ansLower.startsWith("$o ") || ansLower.contains(") $o")
+        }
+        if (direct != null) return direct
+        return options.firstOrNull { opt ->
+            val oText = opt.text.trim()
+            oText.isNotEmpty() && MathematicalAnswerComparator.areEquivalent(ansTrimmed, oText)
         }
     }
 }

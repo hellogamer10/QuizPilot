@@ -38,7 +38,8 @@ data class ScannerUiSnapshot(
     val activeSelectionMode: SelectionMode = SelectionMode.NONE,
     val needsQuestionConfirmation: Boolean = false,
     val autoSelectStatus: AutoSelectStatus = AutoSelectStatus.READY,
-    val autoSelectDiagnostic: AnswerSelectionDiagnostic = AnswerSelectionDiagnostic()
+    val autoSelectDiagnostic: AnswerSelectionDiagnostic = AnswerSelectionDiagnostic(),
+    val isPopupDismissed: Boolean = false
 )
 
 /**
@@ -102,7 +103,8 @@ class ScannerSessionRepository {
                 ambiguousCandidates = emptyList(),
                 detectedHighlights = highlights.take(4),
                 statusDetail = statusDetail,
-                lastScanAtMillis = System.currentTimeMillis()
+                lastScanAtMillis = System.currentTimeMillis(),
+                isPopupDismissed = false
             )
         }
     }
@@ -115,7 +117,8 @@ class ScannerSessionRepository {
                 lastFailure = null,
                 detectedHighlights = candidates.map { c -> c.normalizedStem.take(48) },
                 statusDetail = "Multiple questions detected on screen. Select which question to solve.",
-                lastScanAtMillis = System.currentTimeMillis()
+                lastScanAtMillis = System.currentTimeMillis(),
+                isPopupDismissed = false
             )
         }
     }
@@ -130,16 +133,38 @@ class ScannerSessionRepository {
                 detectedHighlights = emptyList(),
                 lastSelectedAnswer = selectedAnswer,
                 statusDetail = "Verified \"$selectedAnswer\" — calculating next from start...",
-                lastScanAtMillis = System.currentTimeMillis()
+                lastScanAtMillis = System.currentTimeMillis(),
+                isPopupDismissed = true
             )
         }
     }
 
-    fun publishSelectedOnly(selectedAnswer: String) {
+    fun publishSelectedOnly(selectedAnswer: String, dismissPopup: Boolean = false) {
         _snapshot.update {
             it.copy(
                 lastSelectedAnswer = selectedAnswer,
-                statusDetail = "Verified selection \"$selectedAnswer\" on screen."
+                statusDetail = "Verified selection \"$selectedAnswer\" on screen.",
+                isPopupDismissed = dismissPopup || it.isPopupDismissed
+            )
+        }
+    }
+
+    fun dismissAnswerPopup() {
+        _snapshot.update {
+            it.copy(isPopupDismissed = true)
+        }
+    }
+
+    fun onCapturePreemptedKeepOverlay(
+        detail: String = "Screen recorder active or external capture took over. Overlay stays visible."
+    ) {
+        _snapshot.update {
+            it.copy(
+                isCaptureActive = false,
+                isPaused = true,
+                isOverlayVisible = true,
+                status = ScannerStatus.PAUSED,
+                statusDetail = detail
             )
         }
     }
@@ -157,10 +182,12 @@ class ScannerSessionRepository {
         _snapshot.update {
             it.copy(
                 status = ScannerStatus.NO_QUESTION_DETECTED,
+                latestResult = null,
                 ambiguousCandidates = emptyList(),
                 detectedHighlights = emptyList(),
                 statusDetail = "No clear math or quiz question detected on screen.",
-                lastScanAtMillis = System.currentTimeMillis()
+                lastScanAtMillis = System.currentTimeMillis(),
+                isPopupDismissed = false
             )
         }
     }
@@ -172,7 +199,8 @@ class ScannerSessionRepository {
                 lastFailure = failure,
                 ambiguousCandidates = emptyList(),
                 statusDetail = failure.reason,
-                lastScanAtMillis = System.currentTimeMillis()
+                lastScanAtMillis = System.currentTimeMillis(),
+                isPopupDismissed = false
             )
         }
     }
@@ -182,7 +210,8 @@ class ScannerSessionRepository {
             it.copy(
                 status = ScannerStatus.RECOGNITION_FAILED,
                 statusDetail = reason,
-                lastScanAtMillis = System.currentTimeMillis()
+                lastScanAtMillis = System.currentTimeMillis(),
+                isPopupDismissed = false
             )
         }
     }
@@ -195,7 +224,8 @@ class ScannerSessionRepository {
                 lastFailure = null,
                 ambiguousCandidates = emptyList(),
                 statusDetail = null,
-                lastScanAtMillis = System.currentTimeMillis()
+                lastScanAtMillis = System.currentTimeMillis(),
+                isPopupDismissed = false
             )
         }
     }
@@ -214,7 +244,7 @@ class ScannerSessionRepository {
         _snapshot.update { it.copy(activeSelectionMode = mode) }
     }
 
-    fun publishAnswerNotHere() {
+    fun publishAnswerNotHere(evaluatedSummary: String? = null) {
         _snapshot.update {
             it.copy(
                 status = ScannerStatus.NO_QUESTION_DETECTED,
@@ -223,7 +253,9 @@ class ScannerSessionRepository {
                 ambiguousCandidates = emptyList(),
                 detectedHighlights = emptyList(),
                 statusDetail = SelectionZoneManager.ANSWER_NOT_HERE_MESSAGE,
-                lastScanAtMillis = System.currentTimeMillis()
+                lastOcrWarning = evaluatedSummary,
+                lastScanAtMillis = System.currentTimeMillis(),
+                isPopupDismissed = false
             )
         }
     }

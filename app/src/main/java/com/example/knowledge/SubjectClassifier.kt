@@ -28,9 +28,48 @@ internal data class ClassifiedQuestion(
  */
 internal object SubjectClassifier {
 
-    private val OPTION_LINE_REGEX = Regex("""^\s*\(?([A-Da-d1-4])\s*[.):\]]\s+(.+?)\s*$""")
+    private val OPTION_STD_REGEX = Regex(
+        """^\s*\(?([A-Da-d])\s*[.):\]]\s+(.+?)\s*$"""
+    )
+    private val OPTION_NUM_REGEX = Regex(
+        """^\s*(?:\(?([1-4])\s*[):\]=]\s+|([1-4])\.\s+)(.+?)\s*$"""
+    )
+    private val OPTION_EQ_REGEX = Regex(
+        """^\s*\(?([A-Da-d])\s*=\s*(.+?)\s*$"""
+    )
     private val ASSERTION_REGEX = Regex("""Assertion\s*\(?A\)?\s*[:\-]\s*(.+)""", RegexOption.IGNORE_CASE)
     private val REASON_REGEX = Regex("""Reason\s*\(?R\)?\s*[:\-]\s*(.+)""", RegexOption.IGNORE_CASE)
+
+    internal fun blockUsesEqualsOptions(lines: List<String>): Boolean {
+        val trimmed = lines.map { it.trim() }.filter { it.isNotEmpty() }
+        if (trimmed.size < 2) return false
+        val eqCount = trimmed.count { OPTION_EQ_REGEX.matches(it) }
+        if (eqCount >= 2) return true
+        if (eqCount == 1 && trimmed.any { OPTION_STD_REGEX.matches(it) || OPTION_NUM_REGEX.matches(it) }) {
+            return true
+        }
+        return false
+    }
+
+    internal fun parseOptionLine(line: String, allowEqualsFormat: Boolean = false): QuizOption? {
+        val trimmed = line.trim()
+        OPTION_STD_REGEX.matchEntire(trimmed)?.let { m ->
+            val txt = m.groupValues[2].trim()
+            if (txt.isNotEmpty()) return QuizOption(m.groupValues[1].uppercase(), txt)
+        }
+        OPTION_NUM_REGEX.matchEntire(trimmed)?.let { m ->
+            val label = m.groupValues[1].ifEmpty { m.groupValues[2] }.trim()
+            val txt = m.groupValues[3].trim()
+            if (label.isNotEmpty() && txt.isNotEmpty()) return QuizOption(label, txt)
+        }
+        if (allowEqualsFormat) {
+            OPTION_EQ_REGEX.matchEntire(trimmed)?.let { m ->
+                val txt = m.groupValues[2].trim()
+                if (txt.isNotEmpty()) return QuizOption(m.groupValues[1].uppercase(), txt)
+            }
+        }
+        return null
+    }
 
     private data class SignalRule(
         val subject: SubjectCategory,
@@ -109,12 +148,13 @@ internal object SubjectClassifier {
         val lower = cleanedRaw.lowercase()
         val lines = cleanedRaw.lines().map { it.trim() }.filter { it.isNotEmpty() }
 
+        val allowEqualsOptions = blockUsesEqualsOptions(lines)
         val options = mutableListOf<QuizOption>()
         val stemLines = mutableListOf<String>()
         for (line in lines) {
-            val optMatch = OPTION_LINE_REGEX.matchEntire(line)
-            if (optMatch != null && lines.size >= 2) {
-                options.add(QuizOption(optMatch.groupValues[1].uppercase(), optMatch.groupValues[2].trim()))
+            val opt = if (lines.size >= 2) parseOptionLine(line, allowEqualsOptions) else null
+            if (opt != null) {
+                options.add(opt)
             } else {
                 stemLines.add(line)
             }

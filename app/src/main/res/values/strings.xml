@@ -34,7 +34,6 @@
     <string name="scanner_permission_title">Screen Capture &amp; Overlay Permissions</string>
     <string name="scanner_permission_desc">QuizPilot captures your screen only after you approve the Android system prompt. Screenshots are processed locally on-device and discarded immediately—never saved or uploaded.</string>
     <string name="scanner_overlay_grant">Grant Overlay</string>
-    <string name="scanner_overlay_granted">Overlay Active Ready</string>
     <string name="scanner_notif_grant">Allow Notifications</string>
 
     <!-- Scanner States -->
@@ -76,15 +75,11 @@
     <string name="settings_interval">Scan Interval</string>
     <string name="settings_overlay">Floating Overlay</string>
     <string name="settings_haptics">Haptic Feedback</string>
-    <string name="settings_history">History Storage</string>
     <string name="settings_knowledge_title">Solver &amp; Knowledge Mode</string>
     <string name="settings_offline_toggle">Offline Mode (Local Math Only)</string>
     <string name="settings_offline_sub">Strict offline math &amp; unit calculations only with zero network usage.</string>
     <string name="settings_trig_degrees_toggle">Trigonometry in Degrees (°)</string>
     <string name="settings_trig_degrees_sub">Use degrees for sin/cos/tan unless radians are explicitly specified.</string>
-    <string name="settings_cache_title">Question Cache &amp; Deduplication</string>
-    <string name="settings_ai_providers_title">Optional Free AI &amp; Wolfram|Alpha</string>
-    <string name="settings_api_guide_title">API &amp; Engine Setup Guide</string>
     <string name="settings_privacy_title">Keystore &amp; Offline-First Privacy</string>
     <string name="settings_privacy_body">Screenshots stay 100% on-device and are released immediately. User API keys are encrypted with Android Keystore AES/GCM, masked in UI, and never logged or shared. Offline Mode performs strictly local deterministic Math with zero network calls.</string>
     <string name="settings_about_title">About QuizPilot</string>
@@ -107,4 +102,6 @@
     <string name="settings_auto_select_sub">Automatically tap the solved answer button on screen when found.</string>
     <string name="settings_calc_from_start_toggle">Calculate From Start After Selection</string>
     <string name="settings_calc_from_start_sub">Immediately reset state and scan the next question right after selecting an answer.</string>
+    <string name="settings_auto_dismiss_popup_toggle">Auto-Dismiss Popup After Selection</string>
+    <string name="settings_auto_dismiss_popup_sub">Automatically close the floating answer popup after tapping a verified answer.</string>
 </resources>

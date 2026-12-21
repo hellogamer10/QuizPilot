@@ -324,6 +324,10 @@ class MathPilotViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch { settingsRepo.setAutoCalculateFromStart(enabled) }
     }
 
+    fun setAutoDismissPopupAfterSelection(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.setAutoDismissPopupAfterSelection(enabled) }
+    }
+
     fun setOfflineOnlyMode(enabled: Boolean) {
         if (enabled) {
             activeSolveJob?.cancel()

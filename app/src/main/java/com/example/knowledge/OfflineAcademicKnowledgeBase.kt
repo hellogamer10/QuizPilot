@@ -2,7 +2,6 @@ package com.example.knowledge
 
 import com.example.math.MathSolveResult
 import com.example.math.ProblemSource
-import com.example.math.QuestionType
 import com.example.math.SubjectCategory
 
 internal data class AcademicFact(

@@ -2,7 +2,6 @@ package com.example.math
 
 import kotlin.math.abs
 import kotlin.math.ln
-import kotlin.math.pow
 import kotlin.math.round
 import kotlin.math.sqrt
 

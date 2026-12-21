@@ -30,7 +30,6 @@ import com.example.data.AppSettings
 import com.example.knowledge.ApiUsageTracker
 import com.example.knowledge.NetworkConnectivityMonitor
 import com.example.knowledge.QuizSolverCoordinator
-import com.example.math.ProblemSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -88,11 +87,13 @@ class ScreenCaptureService : Service() {
     private var selectionOverlayAttached: Boolean = false
     private var selectionJob: Job? = null
     private lateinit var answerSelectionCoordinator: AnswerSelectionCoordinator
+    @Volatile
+    private var isOverlayPreservedOnPreempt: Boolean = false
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             mainHandler.post {
-                stopAllAndFinish()
+                handleSystemCaptureStoppedKeepOverlay()
             }
         }
 
@@ -213,7 +214,8 @@ class ScreenCaptureService : Service() {
                 answerSelectionCoordinator.resetFingerprintState(null)
                 triggerSingleScan(forceScan = true, forceFresh = true)
             },
-            onCloseOverlay = { stopAllAndFinish() }
+            onCloseOverlay = { stopAllAndFinish() },
+            onDismissPopup = { app.scannerSessionRepository.dismissAnswerPopup() }
         )
 
         selectionJob = serviceScope.launch {
@@ -228,7 +230,9 @@ class ScreenCaptureService : Service() {
         diagnosticsJob = serviceScope.launch {
             CoordinateDiagnosticsState.state.collectLatest { diag ->
                 selectionOverlayView?.updateDiagnostics(diag)
-                if (diag.enabled && selectionOverlayView == null && mediaProjection != null) {
+                if (diag.enabled && selectionOverlayView == null &&
+                    (mediaProjection != null || isOverlayPreservedOnPreempt)
+                ) {
                     syncSelectionOverlayWindow()
                 }
             }
@@ -271,7 +275,7 @@ class ScreenCaptureService : Service() {
                 }
 
                 overlayController?.setHapticsEnabled(settings.hapticFeedbackEnabled)
-                if (settings.overlayEnabled && mediaProjection != null) {
+                if (settings.overlayEnabled && (mediaProjection != null || isOverlayPreservedOnPreempt)) {
                     val shown = overlayController?.show() == true
                     app.scannerSessionRepository.setOverlayVisible(shown)
                     syncSelectionOverlayWindow()
@@ -349,8 +353,10 @@ class ScreenCaptureService : Service() {
         }
         val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-        val flags = if (interactive) baseFlags else (baseFlags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+        val flags = (if (interactive) baseFlags else (baseFlags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)) and
+            WindowManager.LayoutParams.FLAG_SECURE.inv()
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -523,6 +529,7 @@ class ScreenCaptureService : Service() {
     }
 
     private fun beginForegroundWithProjection(resultCode: Int, resultData: Intent) {
+        isOverlayPreservedOnPreempt = false
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
@@ -866,6 +873,70 @@ class ScreenCaptureService : Service() {
                     }
                     answerSelectionCoordinator.onQuestionChanged(best.solution.fingerprint)
 
+                    if (activeZone != null) {
+                        val distinctOptionCount = AnswerOptionFinder.countDistinctOptionCandidates(
+                            tokens = ocrOutput.answerTokens,
+                            questionBox = best.boundingBox
+                        )
+                        val overlayRects = overlayController?.getOverlayVisibleRectsOnScreen().orEmpty()
+                        val ocrOptionMatch = if (distinctOptionCount >= 1) {
+                            AnswerOptionFinder.findBestAnswerOption(
+                                solution = best.solution,
+                                questionBox = best.boundingBox,
+                                tokens = ocrOutput.answerTokens,
+                                bitmapWidth = ocrOutput.bitmapWidth,
+                                bitmapHeight = ocrOutput.bitmapHeight,
+                                screenWidth = screenMetrics.rawWidthPx,
+                                screenHeight = screenMetrics.rawHeightPx,
+                                overlayScreenRects = overlayRects
+                            )
+                        } else null
+                        val a11yZoneMatch = if (ocrOptionMatch == null && AccessibilityServiceState.isConnected.value) {
+                            val qScreenRect = best.boundingBox?.let {
+                                CoordinateConverter.bitmapRectToScreenRect(
+                                    bitmapRect = it,
+                                    bitmapWidth = ocrOutput.bitmapWidth,
+                                    bitmapHeight = ocrOutput.bitmapHeight,
+                                    metrics = screenMetrics
+                                )
+                            }
+                            AccessibilityServiceState.findMatchingOption(
+                                solution = best.solution,
+                                questionScreenRect = qScreenRect,
+                                overlayScreenRects = overlayRects,
+                                preferredScreenPoint = null
+                            )?.takeIf { inspection ->
+                                activeZone.overlaps(
+                                    other = inspection.boundsInScreen,
+                                    screenWidth = screenMetrics.rawWidthPx,
+                                    screenHeight = screenMetrics.rawHeightPx
+                                )
+                            }
+                        } else null
+
+                        if (distinctOptionCount >= 2 && ocrOptionMatch == null && a11yZoneMatch == null) {
+                            answerSelectionCoordinator.onAnswerInvalidated(
+                                "Solved answer not present among options in selected area"
+                            )
+                            activeSelectionJob?.cancel()
+                            activeSelectionJob = null
+                            app.scannerSessionRepository.publishAnswerNotHere(
+                                evaluatedSummary = "${best.solution.interpretedExpression} = ${best.solution.answer}"
+                            )
+                            return false
+                        }
+                    }
+
+                    val prevSnap = app.scannerSessionRepository.snapshot.value
+                    val sameDismissedQuestion = !forceScan && !forceFresh &&
+                        prevSnap.isPopupDismissed &&
+                        prevSnap.latestResult?.fingerprint != null &&
+                        prevSnap.latestResult.fingerprint == best.solution.fingerprint &&
+                        prevSnap.latestResult.answer == best.solution.answer
+                    if (sameDismissedQuestion) {
+                        return false
+                    }
+
                     val highlights = outcome.candidates.map { it.solution.interpretedExpression }
                     val a11yConnected = AccessibilityServiceState.isConnected.value
                     val hintIfNoA11y = if (currentSettings.autoSelectAnswerEnabled && !a11yConnected) {
@@ -919,7 +990,10 @@ class ScreenCaptureService : Service() {
                             app.scannerSessionRepository.resetForNextCalculation(selectionOutcome.selectedLabel)
                             return true
                         } else {
-                            app.scannerSessionRepository.publishSelectedOnly(selectionOutcome.selectedLabel)
+                            app.scannerSessionRepository.publishSelectedOnly(
+                                selectedAnswer = selectionOutcome.selectedLabel,
+                                dismissPopup = currentSettings.autoDismissPopupAfterSelection
+                            )
                         }
                     }
                 }
@@ -1006,6 +1080,43 @@ class ScreenCaptureService : Service() {
         updateNotification()
     }
 
+    internal fun handleSystemCaptureStoppedKeepOverlay() {
+        if (mediaProjection == null && isOverlayPreservedOnPreempt) return
+        isOverlayPreservedOnPreempt = true
+        pendingForceScan = false
+        scanLoopJob?.cancel()
+        scanLoopJob = null
+        activeSolveJob?.cancel()
+        activeSolveJob = null
+        activeSelectionJob?.cancel()
+        activeSelectionJob = null
+        isScanInProgress = false
+        isPaused = true
+
+        releaseCaptureResources()
+        frameProcessor.release()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_DETACH)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(false)
+        }
+
+        if (currentSettings.overlayEnabled && android.provider.Settings.canDrawOverlays(this)) {
+            val shown = overlayController?.show() == true
+            app.scannerSessionRepository.setOverlayVisible(shown)
+            syncSelectionOverlayWindow()
+        }
+        app.scannerSessionRepository.onCapturePreemptedKeepOverlay()
+        OverlayTouchDiagnostics.record(
+            "media_projection",
+            "PREEMPTED_KEEP_OVERLAY",
+            consumed = true,
+            detail = "External screen recording active; overlay preserved"
+        )
+    }
+
     private fun stopAllAndFinish() {
         OverlayTouchDiagnostics.record(
             FloatingOverlayController.CTRL_CLOSE,
@@ -1013,6 +1124,7 @@ class ScreenCaptureService : Service() {
             consumed = true,
             detail = "stopAllAndFinish"
         )
+        isOverlayPreservedOnPreempt = false
         pendingForceScan = false
         scanLoopJob?.cancel()
         scanLoopJob = null

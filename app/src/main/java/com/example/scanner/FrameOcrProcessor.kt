@@ -413,6 +413,7 @@ internal class FrameOcrProcessor {
             }
         }
 
+        pairSplitOptionLabelTokens(rawLines, answerTokens)
         val stackedFractions = extractStackedFractions(rawLines, confidences)
         val mergedRowsRaw = mergeSameRowLines(rawLines)
         val mergedRows = mergedRowsRaw.map { (mergedText, mergedSourceBox) ->
@@ -520,11 +521,84 @@ internal class FrameOcrProcessor {
         const val MAX_CAPTURE_EDGE_PX = 1600
 
         private val OVERLAY_UI_NOISE = Regex(
-            """^(?:Tap:\s*.+|QuizPilot(?:\s+Auto-Select)?|Offline\s*•\s*Math\s*Only|Online\s*•\s*(?:Connected|No\s*Internet)|Offline|Online|No\s*Net|Online\s*req|Select\s*Q|No\s*Q|Scan\s*Now|Solving\.{0,3}|Recognizing\.{0,3}|Scanning\.{0,3}|Paused|Ready|Copy|Answer\s+not\s+here|PERM|TEMP)$""",
+            """^(?:Tap:\s*.+|QuizPilot(?:\s+Auto-Select)?|Offline\s*•\s*Math\s*Only|Online\s*•\s*(?:Connected|No\s*Internet)|Offline|Online|No\s*Net|Online\s*req|Select\s*Q|No\s*Q|Scan\s*Now|Solving\.{0,3}|Recognizing\.{0,3}|Scanning\.{0,3}|Paused|Ready|Copy|Exp|Edit\s*Q|Retry|Area|P-Area|T-Area|Auto:(?:ON|OFF|A11y|OK|Fail|Stop|\.{3})|OCR\s+\d+%|CACHED|PERM|TEMP|Answer\s+not\s+here|\d{2}:\d{2}(?::\d{2})?|REC(?:\s+\d{1,2}:\d{2})?|Recording\.{0,3}|Screen\s+recorder|Tap\s+to\s+stop)$""",
             RegexOption.IGNORE_CASE
         )
-        private val MCQ_OPTION_START = Regex("""^\(?[A-Da-d1-4]\s*[.):\]]\s+.+$""")
+        private val MCQ_OPTION_START = Regex("""^\(?[A-Da-d1-4]\s*[.):\]=]\s+.+$""")
+        private val BARE_OPTION_LABEL_MARKER = Regex("""^\(?[A-Da-d]\s*[.):\]=]?$|^\(?[1-4]\s*[.):\]=]$""")
         private val BARE_NUMBER_ONLY = Regex("""^\(?[+\-−]?\s*\d+(?:\.\d+)?\)?$""")
+
+        /**
+         * Associates standalone split option markers (e.g. a circular "C" or "C =" badge)
+         * with their adjacent option value inside horizontal or stacked cards so neither
+         * option detection nor Auto-Select loses the label association.
+         */
+        internal fun pairSplitOptionLabelTokens(
+            rawLines: MutableList<Pair<String, Rect?>>,
+            answerTokens: MutableList<OcrBoxedText>
+        ) {
+            val boxed = rawLines.mapNotNull { (txt, box) ->
+                if (box == null || box.width() <= 0 || box.height() <= 0) null else txt.trim() to box
+            }
+            if (boxed.size < 2) return
+
+            val additions = mutableListOf<Pair<String, Rect>>()
+            for (i in boxed.indices) {
+                val (lblText, lblBox) = boxed[i]
+                if (!BARE_OPTION_LABEL_MARKER.matches(lblText)) continue
+                val lblH = lblBox.height().toFloat()
+                val lblCy = lblBox.centerY()
+                val lblCx = lblBox.centerX()
+
+                // 1. Horizontal neighbor directly to the right on same option row
+                val rightPartner = boxed.withIndex()
+                    .filter { (j, pair) ->
+                        j != i &&
+                            pair.second.left >= lblBox.right - lblH * 0.2f &&
+                            !BARE_OPTION_LABEL_MARKER.matches(pair.first) &&
+                            abs(pair.second.centerY() - lblCy) <= max(lblH, pair.second.height().toFloat()) * 0.75f &&
+                            (pair.second.left - lblBox.right) <= max(lblH * 4.5f, pair.second.width().toFloat() * 1.5f)
+                    }
+                    .minByOrNull { it.value.second.left - lblBox.right }
+                    ?.value
+
+                // 2. Stacked card neighbor directly below label badge
+                val belowPartner = if (rightPartner == null) {
+                    boxed.withIndex()
+                        .filter { (j, pair) ->
+                            j != i &&
+                                pair.second.top >= lblBox.bottom - lblH * 0.2f &&
+                                !BARE_OPTION_LABEL_MARKER.matches(pair.first) &&
+                                (pair.second.top - lblBox.bottom) <= max(lblH, pair.second.height().toFloat()) * 2.2f &&
+                                abs(pair.second.centerX() - lblCx) <= max(lblBox.width(), pair.second.width()) * 0.9f + lblH
+                        }
+                        .minByOrNull { it.value.second.top - lblBox.bottom }
+                        ?.value
+                } else null
+
+                val partner = rightPartner ?: belowPartner ?: continue
+                val formattedLabel = if (lblText.length == 1 && lblText[0].uppercaseChar() in 'A'..'D') {
+                    "${lblText[0].uppercaseChar()})"
+                } else {
+                    lblText
+                }
+                val combinedText = "$formattedLabel ${partner.first}"
+                val unionRect = Rect(lblBox).apply { union(partner.second) }
+                additions.add(combinedText to unionRect)
+            }
+
+            for ((combinedText, unionRect) in additions) {
+                rawLines.add(combinedText to unionRect)
+                answerTokens.add(
+                    OcrBoxedText(
+                        text = combinedText,
+                        boundingBox = unionRect,
+                        isStandaloneElement = true,
+                        parentLineText = combinedText
+                    )
+                )
+            }
+        }
 
         /**
          * Merges horizontally adjacent OCR lines that sit on the same visual row

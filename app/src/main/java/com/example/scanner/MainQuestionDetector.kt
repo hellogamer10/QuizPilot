@@ -4,9 +4,7 @@ import android.graphics.Rect
 import com.example.knowledge.OcrTextCleaner
 import com.example.knowledge.QuestionCandidate
 import com.example.knowledge.SubjectClassifier
-import kotlin.math.abs
 import kotlin.math.max
-import kotlin.math.min
 
 sealed class MainQuestionSelection {
     data class Single(
@@ -32,14 +30,13 @@ sealed class MainQuestionSelection {
 object MainQuestionDetector {
 
     private val UI_CHROME_NOISE = Regex(
-        """^(?:score|level|lives|timer|xp|coins|skip|next|submit|continue|advertisement|sponsored|ad|settings|home|back|quizpilot|scan now|no net|online req|select q|tap:\s*\S+)\b""",
+        """^(?:(?:score|level|lives|timer|xp|coins|skip|next|submit|continue|advertisement|sponsored|ad|settings|home|back|quizpilot|scan now|no net|online req|select q|p-area|t-area|edit q|auto:(?:on|off|a11y|ok|fail|stop|\.{3})|tap:\s*\S+)\b|\d{2}:\d{2}(?::\d{2})?$|rec(?:\s+\d{1,2}:\d{2})?$|recording\.{0,3}$|screen\s+recorder$|tap\s+to\s+stop$|start\s+recording$)""",
         RegexOption.IGNORE_CASE
     )
     private val INTERROGATIVE_OR_IMPERATIVE = Regex(
         """\b(?:what|which|who|whom|whose|where|when|why|how|find|solve|calculate|compute|evaluate|simplify|identify|determine|convert|define|explain|factor)\b""",
         RegexOption.IGNORE_CASE
     )
-    private val OPTION_LINE = Regex("""^\(?[A-Da-d1-4]\s*[.):\]]\s+.+$""")
     private val NUMBERED_QUESTION_START = Regex("""^(?:Q\.?\s*\d+|\d{1,2}\s*[.)]|Question\s+\d+)\b""", RegexOption.IGNORE_CASE)
 
     fun detectMainQuestion(
@@ -66,6 +63,7 @@ object MainQuestionDetector {
 
         // Sort top-to-bottom for block clustering
         val sorted = cleanLines.sortedWith(compareBy<Triple<String, Rect?, Float?>> { it.second?.top ?: 0 }.thenBy { it.second?.left ?: 0 })
+        val frameAllowsEqualsOptions = SubjectClassifier.blockUsesEqualsOptions(sorted.map { it.first })
 
         // Cluster vertically close lines into candidate question blocks; split when a new numbered question starts or big vertical gap appears
         val clusters = mutableListOf<MutableList<Triple<String, Rect?, Float?>>>()
@@ -78,11 +76,16 @@ object MainQuestionDetector {
             val lastItem = prevCluster.last()
             val lastBox = lastItem.second
             val curBox = item.second
-            val startsNewNumbered = NUMBERED_QUESTION_START.containsMatchIn(item.first) &&
+            val itemIsOption = SubjectClassifier.parseOptionLine(item.first, frameAllowsEqualsOptions) != null
+            val startsNewNumbered = !itemIsOption &&
+                NUMBERED_QUESTION_START.containsMatchIn(item.first) &&
                 prevCluster.none { NUMBERED_QUESTION_START.containsMatchIn(it.first) && it === prevCluster.last() }
-            val startsSecondInterrogative = !OPTION_LINE.matches(item.first) &&
+            val startsSecondInterrogative = !itemIsOption &&
                 (item.first.endsWith("?") || INTERROGATIVE_OR_IMPERATIVE.containsMatchIn(item.first)) &&
-                prevCluster.any { it.first.endsWith("?") && !OPTION_LINE.matches(it.first) }
+                prevCluster.any {
+                    it.first.endsWith("?") &&
+                        SubjectClassifier.parseOptionLine(it.first, frameAllowsEqualsOptions) == null
+                }
 
             val verticalGapTooLarge = if (lastBox != null && curBox != null && frameHeight > 0) {
                 val lineH = max(lastBox.height(), curBox.height()).coerceAtLeast(18)
@@ -103,9 +106,12 @@ object MainQuestionDetector {
             val stem = classified.cleanedQuestion
             if (stem.length < 3) return@mapNotNull null
 
+            val clusterAllowEquals = SubjectClassifier.blockUsesEqualsOptions(cluster.map { it.first })
             // Use ONLY the non-option stem lines for boundingBox so MCQ options below/beside
             // the question are NEVER excluded as "inside the question" during auto-clicking.
-            val stemEntries = cluster.filterNot { OPTION_LINE.matches(it.first) }.ifEmpty { cluster }
+            val stemEntries = cluster.filterNot {
+                SubjectClassifier.parseOptionLine(it.first, clusterAllowEquals) != null
+            }.ifEmpty { cluster }
             val stemBox = stemEntries.firstNotNullOfOrNull { it.second }?.let { first ->
                 Rect(first).apply {
                     stemEntries.forEach { (_, b, _) -> if (b != null) union(b) }

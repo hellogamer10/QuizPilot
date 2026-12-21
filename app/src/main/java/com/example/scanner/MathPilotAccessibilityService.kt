@@ -618,10 +618,20 @@ class MathPilotAccessibilityService : AccessibilityService() {
 
         val text = node.text?.toString()?.trim().orEmpty()
         val desc = node.contentDescription?.toString()?.trim().orEmpty()
-        val candidateText = when {
+        var candidateText = when {
             text.isNotEmpty() && AnswerOptionFinder.matchesTarget(text, target) -> text
             desc.isNotEmpty() && AnswerOptionFinder.matchesTarget(desc, target) -> desc
             else -> null
+        }
+
+        // Handle option cards whose label ("C =") and value ("24") reside in sibling children of a clickable container
+        if (candidateText == null && node.isClickable && node.childCount in 2..4) {
+            val childTexts = ArrayList<String>(4)
+            collectBriefCardTexts(node, childTexts)
+            val combined = childTexts.joinToString(" ").trim()
+            if (combined.isNotEmpty() && combined.length <= 64 && AnswerOptionFinder.matchesTarget(combined, target)) {
+                candidateText = combined
+            }
         }
 
         if (candidateText != null) {
@@ -636,6 +646,18 @@ class MathPilotAccessibilityService : AccessibilityService() {
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
             collectMatchingNodes(child, windowBounds, target, questionScreenRect, overlayScreenRects, out)
+        }
+    }
+
+    private fun collectBriefCardTexts(node: AccessibilityNodeInfo, out: MutableList<String>, depth: Int = 0) {
+        if (depth > 2 || out.size >= 4 || !node.isVisibleToUser) return
+        val t = node.text?.toString()?.trim()
+        if (!t.isNullOrEmpty() && t.length <= 40) out.add(t)
+        val d = node.contentDescription?.toString()?.trim()
+        if (!d.isNullOrEmpty() && d != t && d.length <= 40) out.add(d)
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            collectBriefCardTexts(child, out, depth + 1)
         }
     }
 

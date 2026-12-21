@@ -24,6 +24,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -92,7 +93,8 @@ internal class FloatingOverlayController(
     private val onSelectAreaPressed: () -> Unit = {},
     private val onEditAreaPressed: () -> Unit = {},
     private val onRetryFailed: () -> Unit = {},
-    private val onCloseOverlay: () -> Unit
+    private val onCloseOverlay: () -> Unit,
+    private val onDismissPopup: () -> Unit = {}
 ) {
 
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -279,9 +281,11 @@ internal class FloatingOverlayController(
             overlayWindowType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
             PixelFormat.TRANSLUCENT
         ).apply {
+            flags = flags and WindowManager.LayoutParams.FLAG_SECURE.inv()
             gravity = Gravity.TOP or Gravity.START
             x = initialX
             y = initialY
@@ -681,7 +685,7 @@ internal class FloatingOverlayController(
         pillScrollView = scroll
         pill.addView(scroll)
 
-        // Compact action row under wrapped answer
+        // Compact horizontally scrollable action chips with right-pinned 48dp dismiss button
         val actionRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -691,57 +695,71 @@ internal class FloatingOverlayController(
             ).apply { topMargin = dp(2) }
         }
 
+        val chipsScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            )
+        }
+        val chipsRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
         val copyBtn = makePopupActionChip(CTRL_PILL_COPY, context.getString(R.string.result_copy), "#4F8BFF") {
             copyCurrentAnswer()
         }
         pillCopyButton = copyBtn
-        actionRow.addView(copyBtn)
+        chipsRow.addView(copyBtn)
 
         val copyExpBtn = makePopupActionChip(CTRL_PILL_COPY_EXP, "Exp", "#60A5FA") {
             copyCurrentExplanation()
         }.apply { visibility = View.GONE }
         pillCopyExpButton = copyExpBtn
-        actionRow.addView(copyExpBtn)
+        chipsRow.addView(copyExpBtn)
 
         val editQBtn = makePopupActionChip(CTRL_PILL_EDIT_Q, "Edit Q", "#A78BFA") {
             openMainApp(openResult = true, editQuery = currentQuestionForEdit)
         }
         pillEditQButton = editQBtn
-        actionRow.addView(editQBtn)
+        chipsRow.addView(editQBtn)
 
         val retryBtn = makePopupActionChip(CTRL_PILL_RETRY, "Retry", "#FBBF24") {
             onRetryFailed()
         }.apply { visibility = View.GONE }
         pillRetryButton = retryBtn
-        actionRow.addView(retryBtn)
+        chipsRow.addView(retryBtn)
 
         val areaEditBtn = makePopupActionChip(CTRL_PILL_EDIT_AREA, "Area", "#94A3B8") {
             onEditAreaPressed()
         }
         pillAreaButton = areaEditBtn
-        actionRow.addView(areaEditBtn)
+        chipsRow.addView(areaEditBtn)
 
         val autoSelectChip = makePopupActionChip(CTRL_PILL_AUTO_SELECT, "Auto", "#34D399") {
             onToggleAutoSelect()
         }
         pillAutoSelectButton = autoSelectChip
-        actionRow.addView(autoSelectChip)
+        chipsRow.addView(autoSelectChip)
 
-        actionRow.addView(View(context).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
-        })
+        chipsScroll.addView(chipsRow)
+        actionRow.addView(chipsScroll)
 
         val dismissPill = createIconButton(
             controlId = CTRL_PILL_DISMISS,
             resId = android.R.drawable.ic_menu_close_clear_cancel,
             contentDesc = "Dismiss result",
             tintColor = Color.parseColor("#94A3B8"),
-            widthPx = dp(38),
+            widthPx = dp(48),
             heightPx = dp(48),
             padVerticalPx = dp(12)
         ) { view ->
             executeControlClick(CTRL_PILL_DISMISS, view) {
                 pill.visibility = View.GONE
+                onDismissPopup()
             }
         }.apply { tag = CTRL_PILL_DISMISS }
         pillDismissButton = dismissPill
@@ -777,7 +795,7 @@ internal class FloatingOverlayController(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            minimumWidth = dp(44)
+            minimumWidth = dp(48)
             minimumHeight = dp(48)
             setPadding(dp(7), dp(6), dp(7), dp(6))
             layoutParams = LinearLayout.LayoutParams(
@@ -821,7 +839,11 @@ internal class FloatingOverlayController(
         collapsedBubble?.visibility = if (collapsed) View.VISIBLE else View.GONE
         if (collapsed) {
             pillContainer?.visibility = View.GONE
-        } else if (lastAppliedSnapshot.status == ScannerStatus.RESULT_FOUND && lastAppliedSnapshot.latestResult != null) {
+        } else if (!lastAppliedSnapshot.isPopupDismissed &&
+            (lastAppliedSnapshot.status == ScannerStatus.RESULT_FOUND ||
+                lastAppliedSnapshot.status == ScannerStatus.PAUSED) &&
+            lastAppliedSnapshot.latestResult != null
+        ) {
             pillContainer?.visibility = View.VISIBLE
         }
         clampPositionToScreen()
@@ -1432,7 +1454,11 @@ internal class FloatingOverlayController(
 
         val result = snapshot.latestResult
         when {
-            snapshot.status == ScannerStatus.RESULT_FOUND && result != null -> showAnswerPill(result, snapshot)
+            snapshot.isPopupDismissed -> {
+                pillContainer?.visibility = View.GONE
+            }
+            (snapshot.status == ScannerStatus.RESULT_FOUND || snapshot.status == ScannerStatus.PAUSED) &&
+                result != null -> showAnswerPill(result, snapshot)
             snapshot.status == ScannerStatus.NO_QUESTION_DETECTED &&
                 snapshot.statusDetail == SelectionZoneManager.ANSWER_NOT_HERE_MESSAGE -> {
                 currentAnswerForCopy = null
@@ -1444,7 +1470,9 @@ internal class FloatingOverlayController(
                     SelectionMode.NONE -> "SELECTION AREA"
                 }
                 pillBadgeText?.visibility = View.VISIBLE
-                pillExprText?.text = "No quiz question or answer found inside selected rectangle."
+                val evalNote = snapshot.lastOcrWarning?.takeIf { it.isNotBlank() }
+                pillExprText?.text = evalNote
+                    ?: "No matching question or option found inside selected rectangle."
                 pillAnswerText?.text = SelectionZoneManager.ANSWER_NOT_HERE_MESSAGE
                 pillAnswerText?.setTextColor(Color.parseColor("#F87171"))
                 pillExplanationText?.visibility = View.GONE
@@ -1472,7 +1500,9 @@ internal class FloatingOverlayController(
                 pillContainer?.visibility = View.VISIBLE
                 syncPopupMaxHeight()
             }
-            snapshot.status == ScannerStatus.SCANNING && result == null -> {
+            result == null ||
+                snapshot.status == ScannerStatus.READY ||
+                snapshot.status == ScannerStatus.NO_QUESTION_DETECTED -> {
                 currentAnswerForCopy = null
                 currentExplanationForCopy = null
                 currentQuestionForEdit = null
@@ -1493,6 +1523,10 @@ internal class FloatingOverlayController(
     }
 
     private fun showAnswerPill(result: MathSolveResult.Success, snapshot: ScannerUiSnapshot) {
+        if (snapshot.isPopupDismissed) {
+            pillContainer?.visibility = View.GONE
+            return
+        }
         currentAnswerForCopy = result.answer
         val expBody = buildString {
             if (!result.explanation.isNullOrBlank()) append(result.explanation)

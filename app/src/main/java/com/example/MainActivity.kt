@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.HapticFeedbackConstants
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -123,6 +124,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Explicitly allow screen recording tools (built-in / 3P MediaProjection) to capture QuizPilot UI cleanly
+        window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         enableEdgeToEdge()
         pendingOpenResult = intent?.getBooleanExtra(FloatingOverlayController.EXTRA_OPEN_RESULT, false) == true
         pendingEditQuery = intent?.getStringExtra(FloatingOverlayController.EXTRA_EDIT_QUERY)
@@ -547,6 +550,7 @@ fun MathPilotRoot(
                             },
                             onAutoSelectChange = viewModel::setAutoSelectAnswerEnabled,
                             onAutoCalculateFromStartChange = viewModel::setAutoCalculateFromStart,
+                            onAutoDismissPopupChange = viewModel::setAutoDismissPopupAfterSelection,
                             onOfflineOnlyChange = viewModel::setOfflineOnlyMode,
                             onAngleUnitDegreesChange = viewModel::setAngleUnitDegrees,
                             onCacheExpiryChange = viewModel::setCacheExpiryHours,

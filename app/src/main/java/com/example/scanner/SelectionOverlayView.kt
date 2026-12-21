@@ -216,7 +216,8 @@ class SelectionOverlayView(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            minHeight = dpInt(40f)
+            minWidth = dpInt(48f)
+            minHeight = dpInt(48f)
             setPadding(dpInt(10f), dpInt(6f), dpInt(10f), dpInt(6f))
             setBackgroundColor(bgColor)
             val lp = LinearLayout.LayoutParams(

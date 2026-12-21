@@ -4,7 +4,6 @@ import com.example.data.AppSettings
 import com.example.math.MathSolveResult
 import com.example.math.ProblemSource
 import com.example.math.SourceReference
-import com.example.math.SubjectCategory
 import com.example.security.SecureKeyStore
 import com.example.security.StoredApiKeyMeta
 import kotlinx.coroutines.CancellationException

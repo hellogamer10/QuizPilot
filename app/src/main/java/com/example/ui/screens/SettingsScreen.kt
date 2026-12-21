@@ -72,6 +72,7 @@ fun SettingsScreen(
     onToggleOverlayVisibilityNow: () -> Unit,
     onAutoSelectChange: (Boolean) -> Unit,
     onAutoCalculateFromStartChange: (Boolean) -> Unit,
+    onAutoDismissPopupChange: (Boolean) -> Unit = {},
     onOfflineOnlyChange: (Boolean) -> Unit = {},
     onAngleUnitDegreesChange: (Boolean) -> Unit = {},
     onCacheExpiryChange: (Int) -> Unit = {},
@@ -262,6 +263,13 @@ fun SettingsScreen(
                     checked = settings.autoCalculateFromStart,
                     onCheckedChange = onAutoCalculateFromStartChange,
                     testTag = "settings_calc_from_start_switch"
+                )
+                SettingsSwitchRow(
+                    title = stringResource(R.string.settings_auto_dismiss_popup_toggle),
+                    subtitle = stringResource(R.string.settings_auto_dismiss_popup_sub),
+                    checked = settings.autoDismissPopupAfterSelection,
+                    onCheckedChange = onAutoDismissPopupChange,
+                    testTag = "settings_auto_dismiss_popup_switch"
                 )
                 OutlinedButton(
                     onClick = onRequestAccessibilityPermission,
