@@ -105,6 +105,12 @@ class MathPilotViewModel(application: Application) : AndroidViewModel(applicatio
                 aiManager.refreshStates(cur)
                 refreshConnectivity()
                 scannerRepo.setModeAndConnectivity(cur.offlineOnlyMode, _isInternetConnected.value)
+                syncAutoSelectStatusWithAccessibility(com.example.scanner.AccessibilityServiceState.isConnected.value)
+            }
+        }
+        viewModelScope.launch {
+            com.example.scanner.AccessibilityServiceState.isConnected.collect { connected ->
+                syncAutoSelectStatusWithAccessibility(connected)
             }
         }
         viewModelScope.launch {
@@ -318,6 +324,33 @@ class MathPilotViewModel(application: Application) : AndroidViewModel(applicatio
             )
         )
         viewModelScope.launch { settingsRepo.setAutoSelectAnswerEnabled(enabled) }
+    }
+
+    private fun syncAutoSelectStatusWithAccessibility(connected: Boolean) {
+        val enabled = settings.value.autoSelectAnswerEnabled
+        val currentDiag = scannerRepo.snapshot.value.autoSelectDiagnostic
+        val currentStatus = currentDiag.status
+        val targetStatus = when {
+            !enabled -> com.example.scanner.AutoSelectStatus.DISABLED
+            !connected -> com.example.scanner.AutoSelectStatus.NEEDS_PERMISSION
+            currentStatus == com.example.scanner.AutoSelectStatus.DISABLED ||
+                currentStatus == com.example.scanner.AutoSelectStatus.NEEDS_PERMISSION ->
+                com.example.scanner.AutoSelectStatus.READY
+            else -> currentStatus
+        }
+        if (targetStatus != currentStatus) {
+            scannerRepo.updateAutoSelectDiagnostic(
+                currentDiag.copy(
+                    status = targetStatus,
+                    failureReason = when {
+                        !enabled -> "Auto Select disabled by user"
+                        !connected -> currentDiag.failureReason
+                        else -> null
+                    },
+                    timestampMillis = System.currentTimeMillis()
+                )
+            )
+        }
     }
 
     fun setAutoCalculateFromStart(enabled: Boolean) {
@@ -542,6 +575,7 @@ class MathPilotViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun onAppResumed() {
         updateManager.onHostResumed()
+        syncAutoSelectStatusWithAccessibility(com.example.scanner.AccessibilityServiceState.isConnected.value)
     }
 
     fun getInstallPermissionIntent() = updateManager.createInstallPermissionIntent()

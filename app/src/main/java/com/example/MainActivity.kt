@@ -269,12 +269,28 @@ fun MathPilotRoot(
         runCatching { context.startActivity(intent) }
     }
 
-    fun openAccessibilitySettings() {
+    fun openAppInfoSettings() {
         Toast.makeText(
             context,
-            "Find \"QuizPilot Auto-Select\" in Accessibility settings and turn it on.",
+            "Tap ⋮ (top right) -> Allow restricted settings, and set Battery to Unrestricted.",
             Toast.LENGTH_LONG
         ).show()
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:${context.packageName}")
+        )
+        runCatching { context.startActivity(intent) }
+    }
+
+    fun openAccessibilitySettings() {
+        val toastText = if (AccessibilityServiceState.isEnabledInSettings(context) &&
+            !AccessibilityServiceState.isConnected.value
+        ) {
+            "QuizPilot Auto-Select is enabled in Settings but disconnected. Toggle it OFF then ON, or Allow restricted settings in App Info."
+        } else {
+            "Turn on \"QuizPilot Auto-Select\". If blocked on Android 13+, open App Info -> ⋮ -> Allow restricted settings."
+        }
+        Toast.makeText(context, toastText, Toast.LENGTH_LONG).show()
         val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
         runCatching { context.startActivity(intent) }
     }
@@ -484,6 +500,7 @@ fun MathPilotRoot(
                                 }
                             },
                             onRequestAccessibilityPermission = { openAccessibilitySettings() },
+                            onOpenAppInfoForRestrictedSettings = { openAppInfoSettings() },
                             onManualInputChange = viewModel::updateManualInput,
                             onAppendToken = viewModel::appendToken,
                             onSolveManual = {
@@ -598,6 +615,7 @@ fun MathPilotRoot(
                                 }
                             },
                             onRequestAccessibilityPermission = { openAccessibilitySettings() },
+                            onOpenAppInfoForRestrictedSettings = { openAppInfoSettings() },
                             onHapticsChange = viewModel::setHapticFeedbackEnabled,
                             onSaveHistoryChange = viewModel::setSaveHistoryEnabled,
                             onClearHistoryClick = {

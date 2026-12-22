@@ -1,8 +1,10 @@
 package com.example
 
+import android.content.ComponentName
 import android.content.Context
 import android.graphics.Rect
 import android.os.Looper
+import android.provider.Settings
 import android.view.View
 import android.view.WindowManager
 import android.widget.HorizontalScrollView
@@ -11,16 +13,22 @@ import com.example.knowledge.QuizSolverCoordinator
 import com.example.knowledge.SubjectClassifier
 import com.example.math.MathEngine
 import com.example.math.MathSolveResult
+import com.example.scanner.AccessibilityServiceState
 import com.example.scanner.AnswerOptionFinder
+import com.example.scanner.AutoSelectStatus
 import com.example.scanner.FloatingOverlayController
 import com.example.scanner.MainQuestionDetector
 import com.example.scanner.MainQuestionSelection
+import com.example.scanner.MathPilotAccessibilityService
 import com.example.scanner.OcrBoxedText
 import com.example.scanner.ScannerSessionRepository
 import com.example.scanner.ScannerStatus
+import com.example.scanner.ScreenCaptureService
 import com.example.scanner.SelectionZoneManager
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -225,6 +233,63 @@ class RemainingFixesAndRecordingTest {
             assertEquals(0, flags and WindowManager.LayoutParams.FLAG_SECURE)
         } finally {
             controller.pause().stop().destroy()
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+    }
+
+    @Test
+    fun `accessibility settings check matches short component names and overlay Auto A11y tap does not turn Auto Select off`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val component = ComponentName(context, MathPilotAccessibilityService::class.java)
+
+        Settings.Secure.putString(
+            context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            component.flattenToShortString()
+        )
+        assertTrue(AccessibilityServiceState.isEnabledInSettings(context))
+
+        Settings.Secure.putString(
+            context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            "com.other/.OtherService:${component.flattenToString()}"
+        )
+        assertTrue(AccessibilityServiceState.isEnabledInSettings(context))
+
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, "")
+        assertFalse(AccessibilityServiceState.isEnabledInSettings(context))
+
+        // Tapping Auto:A11y chip while Accessibility is disconnected must open Accessibility settings
+        // and must NOT turn autoSelectAnswerEnabled off.
+        val serviceController = Robolectric.buildService(ScreenCaptureService::class.java).create()
+        try {
+            val service = serviceController.get()
+            val app = service.application as MathPilotApp
+            runBlocking { app.settingsRepository.setAutoSelectAnswerEnabled(true) }
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertFalse(AccessibilityServiceState.isConnected.value)
+            service.toggleAutoSelectFromOverlay()
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertTrue(runBlocking { app.settingsRepository.settingsFlow.first().autoSelectAnswerEnabled })
+            val launched = shadowOf(app).nextStartedActivity
+            assertNotNull(launched)
+            assertEquals(Settings.ACTION_ACCESSIBILITY_SETTINGS, launched.action)
+
+            // Connecting AccessibilityService transitions NEEDS_PERMISSION -> READY immediately
+            val a11yController = Robolectric.buildService(MathPilotAccessibilityService::class.java).create()
+            try {
+                AccessibilityServiceState.attach(a11yController.get())
+                shadowOf(Looper.getMainLooper()).idle()
+                assertTrue(AccessibilityServiceState.isConnected.value)
+                assertEquals(AutoSelectStatus.READY, app.scannerSessionRepository.snapshot.value.autoSelectStatus)
+            } finally {
+                AccessibilityServiceState.detach(a11yController.get())
+                a11yController.destroy()
+            }
+        } finally {
+            serviceController.destroy()
             shadowOf(Looper.getMainLooper()).idle()
         }
     }

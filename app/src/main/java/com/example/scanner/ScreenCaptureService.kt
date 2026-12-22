@@ -70,6 +70,8 @@ class ScreenCaptureService : Service() {
     private var settingsJob: Job? = null
     private var snapshotJob: Job? = null
     private var diagnosticsJob: Job? = null
+    private var accessibilityJob: Job? = null
+    private var hasSyncedInitialAutoSelect: Boolean = false
 
     private var currentSettings = AppSettings()
     private var isPaused = false
@@ -253,7 +255,8 @@ class ScreenCaptureService : Service() {
                 val connected = NetworkConnectivityMonitor.isConnected(this@ScreenCaptureService)
                 app.scannerSessionRepository.setModeAndConnectivity(settings.offlineOnlyMode, connected)
 
-                if (autoSelectChanged) {
+                if (!hasSyncedInitialAutoSelect || autoSelectChanged) {
+                    hasSyncedInitialAutoSelect = true
                     answerSelectionCoordinator.onAutoSelectToggled(settings.autoSelectAnswerEnabled)
                     if (!settings.autoSelectAnswerEnabled) {
                         activeSelectionJob?.cancel()
@@ -296,6 +299,22 @@ class ScreenCaptureService : Service() {
         snapshotJob = serviceScope.launch {
             app.scannerSessionRepository.snapshot.collectLatest { snap ->
                 overlayController?.updateState(snap)
+            }
+        }
+
+        accessibilityJob = serviceScope.launch {
+            AccessibilityServiceState.isConnected.collectLatest { connected ->
+                if (!currentSettings.autoSelectAnswerEnabled) return@collectLatest
+                val curStatus = app.scannerSessionRepository.snapshot.value.autoSelectStatus
+                if (connected) {
+                    if (curStatus == AutoSelectStatus.NEEDS_PERMISSION ||
+                        curStatus == AutoSelectStatus.DISABLED
+                    ) {
+                        answerSelectionCoordinator.onAutoSelectToggled(true)
+                    }
+                } else if (curStatus != AutoSelectStatus.DISABLED) {
+                    answerSelectionCoordinator.onAutoSelectToggled(true)
+                }
             }
         }
     }
@@ -493,7 +512,16 @@ class ScreenCaptureService : Service() {
         app.scannerSessionRepository.trimTransientState()
     }
 
-    private fun toggleAutoSelectFromOverlay() {
+    internal fun toggleAutoSelectFromOverlay() {
+        val a11yConnected = AccessibilityServiceState.isConnected.value
+        val snapshotStatus = app.scannerSessionRepository.snapshot.value.autoSelectStatus
+        if (currentSettings.autoSelectAnswerEnabled &&
+            (!a11yConnected || snapshotStatus == AutoSelectStatus.NEEDS_PERMISSION)
+        ) {
+            openAccessibilitySettingsFromService()
+            return
+        }
+
         val nextAuto = !currentSettings.autoSelectAnswerEnabled
         currentSettings = currentSettings.copy(autoSelectAnswerEnabled = nextAuto)
         answerSelectionCoordinator.onAutoSelectToggled(nextAuto)
@@ -503,6 +531,24 @@ class ScreenCaptureService : Service() {
         }
         serviceScope.launch {
             app.settingsRepository.setAutoSelectAnswerEnabled(nextAuto)
+        }
+        if (nextAuto && !a11yConnected) {
+            openAccessibilitySettingsFromService()
+        }
+    }
+
+    private fun openAccessibilitySettingsFromService() {
+        val a11yIntent = Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        val started = runCatching { startActivity(a11yIntent); true }.getOrDefault(false)
+        if (started) {
+            val msg = if (AccessibilityServiceState.isEnabledInSettings(this)) {
+                "QuizPilot Auto-Select is enabled in Settings but disconnected—toggle it OFF then ON, or Allow Restricted Settings in App Info."
+            } else {
+                "Turn on \"QuizPilot Auto-Select\". On Android 13+, first open App Info -> ⋮ -> Allow restricted settings if blocked."
+            }
+            android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_LONG).show()
         }
     }
 
@@ -1236,6 +1282,7 @@ class ScreenCaptureService : Service() {
         snapshotJob?.cancel()
         selectionJob?.cancel()
         diagnosticsJob?.cancel()
+        accessibilityJob?.cancel()
         overlayController?.hide()
         removeSelectionOverlayWindow()
         releaseCaptureResources()

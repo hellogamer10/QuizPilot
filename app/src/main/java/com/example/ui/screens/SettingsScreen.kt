@@ -105,6 +105,7 @@ fun SettingsScreen(
     onInstallVerifiedApk: (String) -> Unit = {},
     onRequestInstallPermission: () -> Unit = {},
     onRequestAccessibilityPermission: () -> Unit,
+    onOpenAppInfoForRestrictedSettings: () -> Unit = {},
     onHapticsChange: (Boolean) -> Unit,
     onSaveHistoryChange: (Boolean) -> Unit,
     onClearHistoryClick: () -> Unit,
@@ -328,6 +329,24 @@ fun SettingsScreen(
                                 color = MaterialTheme.colorScheme.error
                             )
                         }
+                    }
+                }
+                if (settings.autoSelectAnswerEnabled &&
+                    (!hasAccessibilityPermission || effectiveStatus == com.example.scanner.AutoSelectStatus.NEEDS_PERMISSION)
+                ) {
+                    Text(
+                        text = "If Android turns off or blocks \"QuizPilot Auto-Select\" (sideloaded APK protection): open App Info -> tap ⋮ (top right) -> Allow restricted settings, and set Battery to Unrestricted.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedButton(
+                        onClick = onOpenAppInfoForRestrictedSettings,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("settings_open_app_info_button")
+                    ) {
+                        Text("Fix Restricted Settings (App Info)")
                     }
                 }
             }

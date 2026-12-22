@@ -81,6 +81,7 @@ fun ScannerScreen(
     onRequestOverlayPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onRequestAccessibilityPermission: () -> Unit,
+    onOpenAppInfoForRestrictedSettings: () -> Unit = {},
     onManualInputChange: (String) -> Unit,
     onAppendToken: (String) -> Unit,
     onSolveManual: () -> Unit,
@@ -530,6 +531,7 @@ fun ScannerScreen(
                 snapshot = scannerSnapshot,
                 onAutoSelectChange = onAutoSelectChange,
                 onRequestAccessibilityPermission = onRequestAccessibilityPermission,
+                onOpenAppInfoForRestrictedSettings = onOpenAppInfoForRestrictedSettings,
                 modifier = Modifier
                     .fillMaxWidth()
                     .widthIn(max = 640.dp)
@@ -648,6 +650,7 @@ private fun AutoSelectDiagnosticsCard(
     snapshot: ScannerUiSnapshot,
     onAutoSelectChange: (Boolean) -> Unit,
     onRequestAccessibilityPermission: () -> Unit,
+    onOpenAppInfoForRestrictedSettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val diag = snapshot.autoSelectDiagnostic
@@ -724,13 +727,34 @@ private fun AutoSelectDiagnosticsCard(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                     )
                 }
-                if (autoSelectEnabled && !hasAccessibilityPermission) {
+                if (autoSelectEnabled &&
+                    (!hasAccessibilityPermission || effectiveStatus == com.example.scanner.AutoSelectStatus.NEEDS_PERMISSION)
+                ) {
                     TextButton(
                         onClick = onRequestAccessibilityPermission,
                         modifier = Modifier.defaultMinSize(minHeight = 48.dp)
                     ) {
                         Text("Enable A11y")
                     }
+                }
+            }
+
+            if (autoSelectEnabled &&
+                (!hasAccessibilityPermission || effectiveStatus == com.example.scanner.AutoSelectStatus.NEEDS_PERMISSION)
+            ) {
+                Text(
+                    text = "If Android blocks \"QuizPilot Auto-Select\" or keeps turning it off: open App Info -> tap ⋮ (top right) -> Allow restricted settings, and set Battery to Unrestricted.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedButton(
+                    onClick = onOpenAppInfoForRestrictedSettings,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("scanner_open_app_info_button")
+                ) {
+                    Text("Fix Restricted Settings (App Info)")
                 }
             }
 

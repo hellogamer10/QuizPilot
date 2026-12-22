@@ -1,6 +1,7 @@
 package com.example.scanner
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
 import android.content.ComponentName
 import android.content.Context
@@ -10,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.example.math.MathSolveResult
@@ -49,7 +51,7 @@ object AccessibilityServiceState {
     internal fun attach(service: MathPilotAccessibilityService) {
         serviceRef = WeakReference(service)
         _isConnected.value = true
-        updateExternalFocus(service.readExternalFocusState())
+        runCatching { updateExternalFocus(service.readExternalFocusState()) }
     }
 
     internal fun detach(service: MathPilotAccessibilityService) {
@@ -70,12 +72,35 @@ object AccessibilityServiceState {
 
     fun isEnabledInSettings(context: Context): Boolean {
         if (_isConnected.value && serviceRef?.get() != null) return true
-        val expected = ComponentName(context, MathPilotAccessibilityService::class.java).flattenToString()
-        val enabled = Settings.Secure.getString(
-            context.contentResolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-        ) ?: return false
-        return enabled.split(':').any { it.equals(expected, ignoreCase = true) }
+        val expectedComponent = ComponentName(context, MathPilotAccessibilityService::class.java)
+        val expectedFlat = expectedComponent.flattenToString()
+        val expectedShort = expectedComponent.flattenToShortString()
+
+        val managerMatched = runCatching {
+            val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+            am?.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+                ?.any { info ->
+                    val id = info.id ?: return@any false
+                    ComponentName.unflattenFromString(id) == expectedComponent ||
+                        id.equals(expectedFlat, ignoreCase = true) ||
+                        id.equals(expectedShort, ignoreCase = true)
+                } == true
+        }.getOrDefault(false)
+        if (managerMatched) return true
+
+        val enabled = runCatching {
+            Settings.Secure.getString(
+                context.contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            )
+        }.getOrNull() ?: return false
+        return enabled.split(':').any { rawEntry ->
+            val entry = rawEntry.trim()
+            if (entry.isEmpty()) return@any false
+            ComponentName.unflattenFromString(entry) == expectedComponent ||
+                entry.equals(expectedFlat, ignoreCase = true) ||
+                entry.equals(expectedShort, ignoreCase = true)
+        }
     }
 
     fun getExternalFocusState(): ExternalFocusState {
@@ -158,12 +183,14 @@ class MathPilotAccessibilityService : AccessibilityService() {
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
             type == AccessibilityEvent.TYPE_WINDOWS_CHANGED
         ) {
-            AccessibilityServiceState.updateExternalFocus(readExternalFocusState())
+            runCatching {
+                AccessibilityServiceState.updateExternalFocus(readExternalFocusState())
+            }
         }
     }
 
     override fun onInterrupt() {
-        // Nothing to interrupt
+        // Keep service bound and responsive on interrupt
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
@@ -177,8 +204,8 @@ class MathPilotAccessibilityService : AccessibilityService() {
     }
 
     internal fun readExternalFocusState(): ExternalFocusState {
-        val activeRoot = rootInActiveWindow
-        val activePkg = activeRoot?.packageName?.toString()
+        val activeRoot = runCatching { rootInActiveWindow }.getOrNull()
+        val activePkg = runCatching { activeRoot?.packageName?.toString() }.getOrNull()
         val windowList = runCatching { windows }.getOrNull().orEmpty()
 
         // Prefer focused TYPE_APPLICATION external window bounds
@@ -539,11 +566,12 @@ class MathPilotAccessibilityService : AccessibilityService() {
         target: ClickTargetInspection,
         out: MutableList<AccessibilityNodeInfo>
     ) {
-        if (!node.isVisibleToUser) return
+        val visible = runCatching { node.isVisibleToUser }.getOrDefault(false)
+        if (!visible) return
         val bounds = Rect()
-        node.getBoundsInScreen(bounds)
-        val txt = node.text?.toString()?.trim().orEmpty()
-        val desc = node.contentDescription?.toString()?.trim().orEmpty()
+        if (!runCatching { node.getBoundsInScreen(bounds); true }.getOrDefault(false)) return
+        val txt = runCatching { node.text?.toString()?.trim() }.getOrNull().orEmpty()
+        val desc = runCatching { node.contentDescription?.toString()?.trim() }.getOrNull().orEmpty()
         val sig = buildNodeSignature(txt.ifEmpty { desc }, bounds, node.packageName?.toString())
         val labelMatches = txt.equals(target.matchedLabel, ignoreCase = true) ||
             desc.equals(target.matchedLabel, ignoreCase = true)
@@ -552,8 +580,9 @@ class MathPilotAccessibilityService : AccessibilityService() {
         if (sig == target.nodeSignature || (labelMatches && centerClose)) {
             out.add(node)
         }
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
+        val count = runCatching { node.childCount }.getOrDefault(0)
+        for (i in 0 until count) {
+            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
             collectNodesNearBoundsOrSignature(child, target, out)
         }
     }
@@ -563,13 +592,14 @@ class MathPilotAccessibilityService : AccessibilityService() {
     }
 
     private fun collectVisibleTexts(node: AccessibilityNodeInfo, out: MutableList<String>) {
-        if (!node.isVisibleToUser) return
-        val txt = node.text?.toString()?.trim()
+        if (!runCatching { node.isVisibleToUser }.getOrDefault(false)) return
+        val txt = runCatching { node.text?.toString()?.trim() }.getOrNull()
         if (!txt.isNullOrBlank()) out.add(txt)
-        val desc = node.contentDescription?.toString()?.trim()
+        val desc = runCatching { node.contentDescription?.toString()?.trim() }.getOrNull()
         if (!desc.isNullOrBlank() && desc != txt) out.add(desc)
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
+        val count = runCatching { node.childCount }.getOrDefault(0)
+        for (i in 0 until count) {
+            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
             collectVisibleTexts(child, out)
         }
     }
@@ -580,7 +610,7 @@ class MathPilotAccessibilityService : AccessibilityService() {
         for (window in windowList) {
             if (window.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
                 val wRoot = runCatching { window.root }.getOrNull() ?: continue
-                val pkg = wRoot.packageName?.toString()
+                val pkg = runCatching { wRoot.packageName?.toString() }.getOrNull()
                 if (pkg != packageName && !pkg.isNullOrBlank() && !isNonQuizSystemOverlayPackage(pkg)) {
                     val wRect = Rect().also { r -> runCatching { window.getBoundsInScreen(r) } }
                         .takeIf { !it.isEmpty }
@@ -590,8 +620,8 @@ class MathPilotAccessibilityService : AccessibilityService() {
                 }
             }
         }
-        val active = rootInActiveWindow
-        val activePkg = active?.packageName?.toString()
+        val active = runCatching { rootInActiveWindow }.getOrNull()
+        val activePkg = runCatching { active?.packageName?.toString() }.getOrNull()
         if (active != null && activePkg != packageName && !activePkg.isNullOrBlank() &&
             !isNonQuizSystemOverlayPackage(activePkg) && result.none { it.first === active }
         ) {
@@ -609,15 +639,15 @@ class MathPilotAccessibilityService : AccessibilityService() {
         overlayScreenRects: List<Rect>,
         out: MutableList<Triple<String, AccessibilityNodeInfo, Rect?>>
     ) {
-        if (!node.isVisibleToUser) return
+        if (!runCatching { node.isVisibleToUser }.getOrDefault(false)) return
         val bounds = Rect()
-        node.getBoundsInScreen(bounds)
+        if (!runCatching { node.getBoundsInScreen(bounds); true }.getOrDefault(false)) return
         if (isInsideAnyOverlay(bounds, overlayScreenRects)) {
             return
         }
 
-        val text = node.text?.toString()?.trim().orEmpty()
-        val desc = node.contentDescription?.toString()?.trim().orEmpty()
+        val text = runCatching { node.text?.toString()?.trim() }.getOrNull().orEmpty()
+        val desc = runCatching { node.contentDescription?.toString()?.trim() }.getOrNull().orEmpty()
         var candidateText = when {
             text.isNotEmpty() && AnswerOptionFinder.matchesTarget(text, target) -> text
             desc.isNotEmpty() && AnswerOptionFinder.matchesTarget(desc, target) -> desc
@@ -625,7 +655,8 @@ class MathPilotAccessibilityService : AccessibilityService() {
         }
 
         // Handle option cards whose label ("C =") and value ("24") reside in sibling children of a clickable container
-        if (candidateText == null && node.isClickable && node.childCount in 2..4) {
+        val count = runCatching { node.childCount }.getOrDefault(0)
+        if (candidateText == null && runCatching { node.isClickable }.getOrDefault(false) && count in 2..4) {
             val childTexts = ArrayList<String>(4)
             collectBriefCardTexts(node, childTexts)
             val combined = childTexts.joinToString(" ").trim()
@@ -643,20 +674,21 @@ class MathPilotAccessibilityService : AccessibilityService() {
             }
         }
 
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
+        for (i in 0 until count) {
+            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
             collectMatchingNodes(child, windowBounds, target, questionScreenRect, overlayScreenRects, out)
         }
     }
 
     private fun collectBriefCardTexts(node: AccessibilityNodeInfo, out: MutableList<String>, depth: Int = 0) {
-        if (depth > 2 || out.size >= 4 || !node.isVisibleToUser) return
-        val t = node.text?.toString()?.trim()
+        if (depth > 2 || out.size >= 4 || !runCatching { node.isVisibleToUser }.getOrDefault(false)) return
+        val t = runCatching { node.text?.toString()?.trim() }.getOrNull()
         if (!t.isNullOrEmpty() && t.length <= 40) out.add(t)
-        val d = node.contentDescription?.toString()?.trim()
+        val d = runCatching { node.contentDescription?.toString()?.trim() }.getOrNull()
         if (!d.isNullOrEmpty() && d != t && d.length <= 40) out.add(d)
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
+        val count = runCatching { node.childCount }.getOrDefault(0)
+        for (i in 0 until count) {
+            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
             collectBriefCardTexts(child, out, depth + 1)
         }
     }
@@ -715,12 +747,13 @@ class MathPilotAccessibilityService : AccessibilityService() {
         var current: AccessibilityNodeInfo? = node
         var depth = 0
         while (current != null && depth < 6) {
-            if (current.isClickable && current.isEnabled) {
-                if (current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            val clickable = runCatching { current.isClickable && current.isEnabled }.getOrDefault(false)
+            if (clickable) {
+                if (runCatching { current.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)) {
                     return true
                 }
             }
-            current = current.parent
+            current = runCatching { current.parent }.getOrNull()
             depth++
         }
         return false
