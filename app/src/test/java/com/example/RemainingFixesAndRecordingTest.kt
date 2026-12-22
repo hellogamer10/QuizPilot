@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
+import android.graphics.RectF
 import android.os.Looper
 import android.provider.Settings
 import android.view.View
@@ -13,6 +14,7 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.test.core.app.ApplicationProvider
 import com.example.knowledge.QuizSolverCoordinator
@@ -32,7 +34,11 @@ import com.example.scanner.OcrExtractionOutput
 import com.example.scanner.OcrImagePreprocessor
 import com.example.scanner.ScannerSessionRepository
 import com.example.scanner.ScannerStatus
+import com.example.scanner.ScannerUiSnapshot
 import com.example.scanner.ScreenCaptureService
+import com.example.scanner.SelectButtonPressOutcome
+import com.example.scanner.SelectionAreaRole
+import com.example.scanner.SelectionMode
 import com.example.scanner.SelectionZoneManager
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -481,6 +487,232 @@ class RemainingFixesAndRecordingTest {
         } finally {
             activityController.pause().stop().destroy()
             shadowOf(Looper.getMainLooper()).idle()
+        }
+    }
+
+    @Test
+    fun `compact overlay removes Area button, exposes QA and AA buttons with independent Perm-Temp states, and shrinks drawer`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val density = context.resources.displayMetrics.density
+        val controller = FloatingOverlayController(
+            context = context,
+            onScanNow = {},
+            onTogglePause = {},
+            onCloseOverlay = {}
+        )
+        val (root, _) = controller.buildOverlayViewTree()
+        val bar = controller.barContainer!!
+        val pill = controller.pillContainer!!
+
+        // Assert compact dimensions
+        root.measure(
+            View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(2400, View.MeasureSpec.AT_MOST)
+        )
+        assertTrue("Compact vertical dock width should be <= 56dp (was ${bar.measuredWidth})", bar.measuredWidth <= (56 * density).toInt() + 2)
+        assertTrue("Compact vertical dock height should be <= 320dp (was ${bar.measuredHeight})", bar.measuredHeight <= (320 * density).toInt() + 2)
+
+        // Assert "Area" button is removed and replaced with separate QA and AA buttons
+        val barTexts = mutableListOf<String>()
+        fun collectTexts(v: View) {
+            if (v is TextView) barTexts.add(v.text.toString())
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) collectTexts(v.getChildAt(i))
+            }
+        }
+        collectTexts(bar)
+        assertFalse("Old single Area button must be removed", barTexts.any { it.equals("Area", ignoreCase = true) })
+        assertNotNull(controller.qaButtonView)
+        assertNotNull(controller.aaButtonView)
+        assertEquals("QA", controller.qaButtonView!!.text.toString())
+        assertEquals("AA", controller.aaButtonView!!.text.toString())
+
+        // AA-only Permanent state must NOT light up QA button
+        controller.updateState(
+            ScannerUiSnapshot(
+                status = ScannerStatus.READY,
+                activeSelectionMode = SelectionMode.PERMANENT,
+                questionSelectionMode = SelectionMode.NONE,
+                answerSelectionMode = SelectionMode.PERMANENT
+            )
+        )
+        assertEquals("QA", controller.qaButtonView!!.text.toString())
+        assertEquals("A-P", controller.aaButtonView!!.text.toString())
+
+        // Both QA=Permanent and AA=Temporary active together
+        controller.updateState(
+            ScannerUiSnapshot(
+                status = ScannerStatus.RESULT_FOUND,
+                latestResult = MathEngine.solve("10 * 4") as MathSolveResult.Success,
+                activeSelectionMode = SelectionMode.PERMANENT,
+                questionSelectionMode = SelectionMode.PERMANENT,
+                answerSelectionMode = SelectionMode.TEMPORARY
+            )
+        )
+        assertEquals("Q-P", controller.qaButtonView!!.text.toString())
+        assertEquals("A-T", controller.aaButtonView!!.text.toString())
+        assertEquals(View.VISIBLE, pill.visibility)
+        assertTrue("Compact side drawer should be <= 220dp wide", pill.measuredWidth <= (220 * density).toInt() + 4)
+
+        controller.hide()
+    }
+
+    @Test
+    fun `QA and AA support independent Permanent and Temporary modes, double-press clearing, and persistence`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        SelectionZoneManager.attach(context)
+        SelectionZoneManager.resetForTest()
+        try {
+            val qa = SelectionZoneManager.setZoneFromScreenRect(
+                rect = RectF(80f, 150f, 980f, 520f),
+                screenWidth = 1080,
+                screenHeight = 2400,
+                mode = SelectionMode.PERMANENT,
+                role = SelectionAreaRole.QUESTION
+            )
+            val aa = SelectionZoneManager.setZoneFromScreenRect(
+                rect = RectF(80f, 700f, 980f, 1650f),
+                screenWidth = 1080,
+                screenHeight = 2400,
+                mode = SelectionMode.TEMPORARY,
+                ownerQuestionFingerprint = "fp_q1",
+                role = SelectionAreaRole.ANSWER
+            )
+            assertNotNull(qa)
+            assertNotNull(aa)
+            assertEquals(qa!!.topRatio, SelectionZoneManager.getQuestionZone()!!.topRatio, 0.001f)
+            assertEquals(aa!!.topRatio, SelectionZoneManager.getAnswerZone()!!.topRatio, 0.001f)
+            assertEquals(SelectionMode.PERMANENT, SelectionZoneManager.getQuestionZone()?.mode)
+            assertEquals(SelectionMode.TEMPORARY, SelectionZoneManager.getAnswerZone()?.mode)
+
+            // Same question keeps Temp AA and Perm QA
+            assertFalse(SelectionZoneManager.onQuestionFingerprintDetected("fp_q1"))
+            assertNotNull(SelectionZoneManager.getQuestionZone())
+            assertNotNull(SelectionZoneManager.getAnswerZone())
+
+            // New question clears ONLY Temp AA, keeping Perm QA intact!
+            assertTrue(SelectionZoneManager.onQuestionFingerprintDetected("fp_q2"))
+            assertNotNull(SelectionZoneManager.getQuestionZone())
+            assertNull(SelectionZoneManager.getAnswerZone())
+
+            // Make AA Permanent too, then double-press QA -> clears ONLY QA, keeps AA intact
+            SelectionZoneManager.setZoneFromScreenRect(
+                rect = RectF(80f, 700f, 980f, 1650f),
+                screenWidth = 1080,
+                screenHeight = 2400,
+                mode = SelectionMode.PERMANENT,
+                role = SelectionAreaRole.ANSWER
+            )
+            val firstQa = SelectionZoneManager.onQuestionAreaButtonPressed(nowElapsedMs = 1000L)
+            assertTrue(firstQa is SelectButtonPressOutcome.FirstPressArmed)
+            val secondQa = SelectionZoneManager.onQuestionAreaButtonPressed(nowElapsedMs = 1500L)
+            assertTrue(secondQa is SelectButtonPressOutcome.ClearedZone)
+            assertNull(SelectionZoneManager.getQuestionZone())
+            assertNotNull(SelectionZoneManager.getAnswerZone())
+
+            // Restore QA as Permanent and verify SharedPreferences reload restores both QA and AA
+            SelectionZoneManager.setZoneFromScreenRect(
+                rect = RectF(80f, 150f, 980f, 520f),
+                screenWidth = 1080,
+                screenHeight = 2400,
+                mode = SelectionMode.PERMANENT,
+                role = SelectionAreaRole.QUESTION
+            )
+            SelectionZoneManager.attach(context)
+            assertEquals(SelectionMode.PERMANENT, SelectionZoneManager.getQuestionZone()?.mode)
+            assertEquals(SelectionMode.PERMANENT, SelectionZoneManager.getAnswerZone()?.mode)
+        } finally {
+            SelectionZoneManager.resetForTest()
+        }
+    }
+
+    @Test
+    fun `sequential QA solve first then AA matching selects option 40 or reports Answer not here`() = runBlocking {
+        SelectionZoneManager.resetForTest()
+        val bmp = Bitmap.createBitmap(720, 1280, Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(Color.WHITE)
+        try {
+            val qaZone = SelectionZoneManager.setZoneFromScreenRect(
+                rect = RectF(60f, 120f, 660f, 340f),
+                screenWidth = 720,
+                screenHeight = 1280,
+                mode = SelectionMode.PERMANENT,
+                role = SelectionAreaRole.QUESTION
+            )!!
+            val aaZone = SelectionZoneManager.setZoneFromScreenRect(
+                rect = RectF(60f, 500f, 660f, 1020f),
+                screenWidth = 720,
+                screenHeight = 1280,
+                mode = SelectionMode.PERMANENT,
+                role = SelectionAreaRole.ANSWER
+            )!!
+
+            // Stage 1 crop strictly matches QA region
+            val qaCrop = OcrImagePreprocessor.cropToSelection(bmp, qaZone)
+            assertTrue(qaCrop.wasCropped)
+            assertEquals(Rect(60, 120, 660, 340), qaCrop.cropRectInSource)
+            qaCrop.recycleIfOwned()
+
+            // Stage 1 OCR solves question in QA FIRST without needing AA options yet
+            val questionOutcome = QuizSolverCoordinator.solveFromOcrLines(
+                lines = listOf("10 × 4" to Rect(120, 180, 420, 260)),
+                frameWidth = 720,
+                frameHeight = 1280,
+                lineConfidences = mapOf("10 × 4" to 0.96f),
+                offlineOnlyMode = true
+            )
+            assertTrue(questionOutcome is QuizSolverCoordinator.OcrSolveOutcome.Solved)
+            val solved = (questionOutcome as QuizSolverCoordinator.OcrSolveOutcome.Solved).primary
+            assertEquals("40", solved.answer)
+
+            // Stage 2 crop strictly matches AA region ONLY after answer is solved
+            val aaCrop = OcrImagePreprocessor.cropToSelection(bmp, aaZone)
+            assertTrue(aaCrop.wasCropped)
+            assertEquals(Rect(60, 500, 660, 1020), aaCrop.cropRectInSource)
+            aaCrop.recycleIfOwned()
+
+            // Match calculated answer "40" against options in AA
+            val aaTokens = listOf(
+                OcrBoxedText("A) 36", Rect(90, 540, 300, 620), isStandaloneElement = true, parentLineText = "A) 36"),
+                OcrBoxedText("B) 40", Rect(90, 660, 300, 740), isStandaloneElement = true, parentLineText = "B) 40"),
+                OcrBoxedText("C) 44", Rect(90, 780, 300, 860), isStandaloneElement = true, parentLineText = "C) 44"),
+                OcrBoxedText("D) 48", Rect(90, 900, 300, 980), isStandaloneElement = true, parentLineText = "D) 48")
+            )
+            val match = AnswerOptionFinder.findBestAnswerOption(
+                solution = solved,
+                questionBox = Rect(120, 180, 420, 260),
+                tokens = aaTokens,
+                bitmapWidth = 720,
+                bitmapHeight = 1280,
+                screenWidth = 720,
+                screenHeight = 1280
+            )
+            assertNotNull(match)
+            assertEquals("B) 40", match!!.matchedText)
+            assertTrue(match.screenY in 660f..740f)
+
+            // If AA has options that do not contain 40, AnswerOptionFinder returns null while count >= 2 -> Answer not here
+            val mismatchedTokens = listOf(
+                OcrBoxedText("A) 32", Rect(90, 540, 300, 620), isStandaloneElement = true),
+                OcrBoxedText("B) 36", Rect(90, 660, 300, 740), isStandaloneElement = true),
+                OcrBoxedText("C) 44", Rect(90, 780, 300, 860), isStandaloneElement = true),
+                OcrBoxedText("D) 48", Rect(90, 900, 300, 980), isStandaloneElement = true)
+            )
+            assertTrue(AnswerOptionFinder.countDistinctOptionCandidates(mismatchedTokens, null) >= 2)
+            assertNull(
+                AnswerOptionFinder.findBestAnswerOption(
+                    solution = solved,
+                    questionBox = Rect(120, 180, 420, 260),
+                    tokens = mismatchedTokens,
+                    bitmapWidth = 720,
+                    bitmapHeight = 1280,
+                    screenWidth = 720,
+                    screenHeight = 1280
+                )
+            )
+        } finally {
+            bmp.recycle()
+            SelectionZoneManager.resetForTest()
         }
     }
 }

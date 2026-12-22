@@ -39,30 +39,45 @@ internal data class OcrExtractionOutput(
     val pass2AnswerTokensCount: Int = 0
 )
 
+internal data class PreparedCapturedFrame(
+    val maskedBitmap: Bitmap?,
+    val bitmapWidth: Int,
+    val bitmapHeight: Int,
+    val skippedDuplicate: Boolean
+) {
+    fun recycle() {
+        val bmp = maskedBitmap
+        if (bmp != null && !bmp.isRecycled) {
+            bmp.recycle()
+        }
+    }
+}
+
 /**
- * Memory-conscious two-pass OCR helper optimized for 2 GB RAM devices:
- * - Pass 1: Strictly crops to active [SelectionZone] BEFORE running ML Kit and recognizes the question stem.
- * - Pass 2: Crops the answers region (`A`, `B`, `C`, `D` / `1..4` options below or beside the stem)
- *   and runs a dedicated high-contrast upscaled OCR pass to maximize answer-option detection accuracy.
- * - Uses a 16x24 luma fingerprint on the raw Image buffer (plus active selection identity) so static
+ * Memory-conscious sequential two-stage OCR helper optimized for 2 GB RAM devices:
+ * - Stage 1 ([runQuestionAreaOcr]): Crops strictly to QA ([SelectionAreaRole.QUESTION]) BEFORE running
+ *   ML Kit and recognizes the question stem so the solver can calculate the answer FIRST.
+ * - Stage 2 ([runAnswerAreaOcr]): Called ONLY AFTER the answer has been calculated. Crops strictly to
+ *   AA ([SelectionAreaRole.ANSWER]) (or the lower/remaining options region if AA is unset) and runs a
+ *   dedicated upscaled high-contrast OCR pass on answer options (`A..D`, `1..4`, etc.).
+ * - Uses a 16x24 luma fingerprint on the raw Image buffer (plus active QA+AA identity) so static
  *   screens skip ML Kit while digit or zone changes always trigger fresh recognition.
- * - Filters out QuizPilot's own floating overlay bounds and validates math plausibility.
  * - Recycles all intermediate Bitmaps immediately after OCR.
  */
 internal class FrameOcrProcessor {
 
     private var recognizer: TextRecognizer? = null
     private var lastFrameFingerprint: Long? = null
-    private var lastSelectionIdentity: String = "FULL"
+    private var lastSelectionIdentity: String = "Q[FULL]|A[AUTO]"
 
     fun resetDeduplication() {
         lastFrameFingerprint = null
-        lastSelectionIdentity = "FULL"
+        lastSelectionIdentity = "Q[FULL]|A[AUTO]"
     }
 
     fun release() {
         lastFrameFingerprint = null
-        lastSelectionIdentity = "FULL"
+        lastSelectionIdentity = "Q[FULL]|A[AUTO]"
         try {
             recognizer?.close()
         } catch (_: Exception) {
@@ -77,54 +92,65 @@ internal class FrameOcrProcessor {
         }
     }
 
-    suspend fun processImage(
+    fun prepareCapturedFrame(
         image: Image,
         forceScan: Boolean,
-        overlayRectInBitmap: Rect? = null,
         overlayRectsInBitmap: List<Rect> = emptyList(),
-        selectionZone: SelectionZone? = null
-    ): OcrExtractionOutput {
+        selectionIdentityKey: String = "Q[FULL]|A[AUTO]"
+    ): PreparedCapturedFrame {
         val plane = image.planes.firstOrNull()
-            ?: return OcrExtractionOutput(emptyList(), emptyMap(), emptyList(), 0, 0, skippedDuplicate = false)
+            ?: return PreparedCapturedFrame(null, 0, 0, skippedDuplicate = false)
         val buffer = plane.buffer
         val pixelStride = plane.pixelStride
         val rowStride = plane.rowStride
         val width = image.width
         val height = image.height
         if (width <= 0 || height <= 0) {
-            return OcrExtractionOutput(emptyList(), emptyMap(), emptyList(), 0, 0, skippedDuplicate = false)
+            return PreparedCapturedFrame(null, 0, 0, skippedDuplicate = false)
         }
-
-        val excludedRects = buildList {
-            if (overlayRectInBitmap != null) add(overlayRectInBitmap)
-            addAll(overlayRectsInBitmap)
-        }
-        val activeZone = selectionZone?.takeIf { it.isValid() }
-        val selIdentity = activeZone?.identityKey() ?: "FULL"
 
         val fingerprint = computeFingerprint(buffer, width, height, pixelStride, rowStride)
         if (!forceScan && lastFrameFingerprint != null &&
             lastFrameFingerprint == fingerprint &&
-            lastSelectionIdentity == selIdentity
+            lastSelectionIdentity == selectionIdentityKey
         ) {
-            return OcrExtractionOutput(
-                lines = emptyList(),
-                lineConfidences = emptyMap(),
-                answerTokens = emptyList(),
+            return PreparedCapturedFrame(
+                maskedBitmap = null,
                 bitmapWidth = width,
                 bitmapHeight = height,
-                skippedDuplicate = true,
-                wasCroppedToSelection = activeZone != null
+                skippedDuplicate = true
             )
         }
         lastFrameFingerprint = fingerprint
-        lastSelectionIdentity = selIdentity
+        lastSelectionIdentity = selectionIdentityKey
 
         val baseBitmap = copyImageToBoundedBitmap(buffer, width, height, pixelStride, rowStride)
-        val maskedBitmap = maskOverlayRegionsOnBitmap(baseBitmap, excludedRects)
+        val maskedBitmap = maskOverlayRegionsOnBitmap(baseBitmap, overlayRectsInBitmap)
+        return PreparedCapturedFrame(
+            maskedBitmap = maskedBitmap,
+            bitmapWidth = maskedBitmap.width,
+            bitmapHeight = maskedBitmap.height,
+            skippedDuplicate = false
+        )
+    }
+
+    suspend fun runQuestionAreaOcr(
+        frame: PreparedCapturedFrame,
+        questionZone: SelectionZone?,
+        overlayRectsInBitmap: List<Rect> = emptyList()
+    ): OcrExtractionOutput {
+        val maskedBitmap = frame.maskedBitmap ?: return OcrExtractionOutput(
+            lines = emptyList(),
+            lineConfidences = emptyMap(),
+            answerTokens = emptyList(),
+            bitmapWidth = frame.bitmapWidth,
+            bitmapHeight = frame.bitmapHeight,
+            skippedDuplicate = frame.skippedDuplicate
+        )
         val bmpW = maskedBitmap.width
         val bmpH = maskedBitmap.height
-        val cropResult = OcrImagePreprocessor.cropToSelection(maskedBitmap, activeZone)
+        val activeQZone = questionZone?.takeIf { it.isValid() }
+        val cropResult = OcrImagePreprocessor.cropToSelection(maskedBitmap, activeQZone)
         return try {
             val rec = getOrCreateRecognizer()
             val pass1Prep = OcrImagePreprocessor.preparePrimaryPass(cropResult)
@@ -134,7 +160,7 @@ internal class FrameOcrProcessor {
                     visionText = vision1,
                     bitmapWidth = bmpW,
                     bitmapHeight = bmpH,
-                    overlayRectsInBitmap = excludedRects,
+                    overlayRectsInBitmap = overlayRectsInBitmap,
                     pass = pass1Prep,
                     wasCroppedToSelection = cropResult.wasCropped,
                     selectionCropRect = if (cropResult.wasCropped) cropResult.cropRectInSource else null,
@@ -144,12 +170,12 @@ internal class FrameOcrProcessor {
                 pass1Prep.recycleIfOwned()
             }
 
-            // Pass 1 retry only when confidence is low, math looks suspicious, or '÷' vs '+' looks ambiguous.
+            // Retry enhanced contrast/sharpened pass only if confidence is low, math looks suspicious, or '÷' vs '+' is ambiguous.
             val shouldRetry = pass1Output.isLowConfidence ||
                 pass1Output.needsUserConfirmation ||
                 pass1Output.hasAmbiguousOperator ||
                 (cropResult.wasCropped && pass1Output.lines.isEmpty())
-            val pass1Best = if (!shouldRetry) {
+            if (!shouldRetry) {
                 pass1Output
             } else {
                 val retryPrep = OcrImagePreprocessor.prepareEnhancedRetryPass(cropResult)
@@ -159,7 +185,7 @@ internal class FrameOcrProcessor {
                         visionText = visionRetry,
                         bitmapWidth = bmpW,
                         bitmapHeight = bmpH,
-                        overlayRectsInBitmap = excludedRects,
+                        overlayRectsInBitmap = overlayRectsInBitmap,
                         pass = retryPrep,
                         wasCroppedToSelection = cropResult.wasCropped,
                         selectionCropRect = if (cropResult.wasCropped) cropResult.cropRectInSource else null,
@@ -187,67 +213,135 @@ internal class FrameOcrProcessor {
                     pass1Output
                 }
             }
+        } finally {
+            cropResult.recycleIfOwned()
+        }
+    }
 
-            // Pass 2 (Dedicated Answers OCR): After Pass 1 identifies the question stem, crop the answer
-            // options region (A, B, C, D / 1..4) and run a dedicated second OCR pass on it.
-            val questionDetection = if (pass1Best.lines.isNotEmpty()) {
-                MainQuestionDetector.detectMainQuestion(
-                    lines = pass1Best.lines,
-                    frameWidth = bmpW,
-                    frameHeight = bmpH,
-                    lineConfidences = pass1Best.lineConfidences,
-                    respectSelectionBounds = cropResult.wasCropped
-                )
-            } else {
-                MainQuestionSelection.None
-            }
-            val primaryQuestionBox = when (questionDetection) {
-                is MainQuestionSelection.Single -> questionDetection.primary.boundingBox
-                is MainQuestionSelection.Ambiguous -> questionDetection.candidates.firstOrNull()?.boundingBox
-                MainQuestionSelection.None -> null
-            }
+    /**
+     * Stage 2 OCR executed ONLY AFTER the answer has been calculated from [runQuestionAreaOcr]:
+     * crops strictly to [answerZone] (AA) when set, or to the remaining/lower answers region
+     * when AA is unset, and runs high-contrast upscaled recognition on the answer choices.
+     */
+    suspend fun runAnswerAreaOcr(
+        frame: PreparedCapturedFrame,
+        answerZone: SelectionZone?,
+        questionZone: SelectionZone? = null,
+        primaryQuestionBox: Rect? = null,
+        overlayRectsInBitmap: List<Rect> = emptyList()
+    ): OcrExtractionOutput {
+        val maskedBitmap = frame.maskedBitmap ?: return OcrExtractionOutput(
+            lines = emptyList(),
+            lineConfidences = emptyMap(),
+            answerTokens = emptyList(),
+            bitmapWidth = frame.bitmapWidth,
+            bitmapHeight = frame.bitmapHeight,
+            skippedDuplicate = false
+        )
+        val bmpW = maskedBitmap.width
+        val bmpH = maskedBitmap.height
+        val activeAZone = answerZone?.takeIf { it.isValid() }
+        val activeQZone = questionZone?.takeIf { it.isValid() }
 
+        val answersCrop = if (activeAZone != null) {
+            OcrImagePreprocessor.cropToSelection(maskedBitmap, activeAZone)
+        } else {
+            OcrImagePreprocessor.cropAnswersRegion(
+                source = maskedBitmap,
+                zone = activeQZone,
+                questionBoxInSource = primaryQuestionBox
+            )
+        }
+        val answersPrep = try {
+            OcrImagePreprocessor.prepareAnswersPass(answersCrop)
+        } catch (e: Throwable) {
+            answersCrop.recycleIfOwned()
+            throw e
+        }
+        return try {
+            val rec = getOrCreateRecognizer()
+            val visionAnswers = recognizeAwait(rec, InputImage.fromBitmap(answersPrep.bitmap, 0))
+            extractStructuredOcr(
+                visionText = visionAnswers,
+                bitmapWidth = bmpW,
+                bitmapHeight = bmpH,
+                overlayRectsInBitmap = overlayRectsInBitmap,
+                pass = answersPrep,
+                wasCroppedToSelection = answersCrop.wasCropped,
+                selectionCropRect = if (answersCrop.wasCropped) answersCrop.cropRectInSource else null,
+                usedSecondPass = true
+            ).copy(usedDedicatedAnswersPass = true)
+        } finally {
+            answersPrep.recycleIfOwned()
+            answersCrop.recycleIfOwned()
+        }
+    }
+
+    suspend fun processImage(
+        image: Image,
+        forceScan: Boolean,
+        overlayRectInBitmap: Rect? = null,
+        overlayRectsInBitmap: List<Rect> = emptyList(),
+        selectionZone: SelectionZone? = null,
+        answerZone: SelectionZone? = null
+    ): OcrExtractionOutput {
+        val excludedRects = buildList {
+            if (overlayRectInBitmap != null) add(overlayRectInBitmap)
+            addAll(overlayRectsInBitmap)
+        }
+        val activeQZone = selectionZone?.takeIf { it.isValid() }
+        val activeAZone = answerZone?.takeIf { it.isValid() }
+        val identityKey = "Q[${activeQZone?.identityKey() ?: "FULL"}]|A[${activeAZone?.identityKey() ?: "AUTO"}]"
+
+        val frame = prepareCapturedFrame(
+            image = image,
+            forceScan = forceScan,
+            overlayRectsInBitmap = excludedRects,
+            selectionIdentityKey = identityKey
+        )
+        if (frame.skippedDuplicate) {
+            return OcrExtractionOutput(
+                lines = emptyList(),
+                lineConfidences = emptyMap(),
+                answerTokens = emptyList(),
+                bitmapWidth = frame.bitmapWidth,
+                bitmapHeight = frame.bitmapHeight,
+                skippedDuplicate = true,
+                wasCroppedToSelection = activeQZone != null
+            )
+        }
+        return try {
+            val pass1Best = runQuestionAreaOcr(frame, activeQZone, excludedRects)
             if (pass1Best.lines.isEmpty()) {
                 pass1Best
             } else {
-                val answersCrop = OcrImagePreprocessor.cropAnswersRegion(
-                    source = maskedBitmap,
-                    zone = activeZone,
-                    questionBoxInSource = primaryQuestionBox
+                val questionDetection = MainQuestionDetector.detectMainQuestion(
+                    lines = pass1Best.lines,
+                    frameWidth = frame.bitmapWidth,
+                    frameHeight = frame.bitmapHeight,
+                    lineConfidences = pass1Best.lineConfidences,
+                    respectSelectionBounds = activeQZone != null
                 )
-                val answersPrep = try {
-                    OcrImagePreprocessor.prepareAnswersPass(answersCrop)
-                } catch (e: Throwable) {
-                    answersCrop.recycleIfOwned()
-                    throw e
+                val primaryQuestionBox = when (questionDetection) {
+                    is MainQuestionSelection.Single -> questionDetection.primary.boundingBox
+                    is MainQuestionSelection.Ambiguous -> questionDetection.candidates.firstOrNull()?.boundingBox
+                    MainQuestionSelection.None -> null
                 }
-                val pass2Answers = try {
-                    val visionAnswers = recognizeAwait(rec, InputImage.fromBitmap(answersPrep.bitmap, 0))
-                    extractStructuredOcr(
-                        visionText = visionAnswers,
-                        bitmapWidth = bmpW,
-                        bitmapHeight = bmpH,
-                        overlayRectsInBitmap = excludedRects,
-                        pass = answersPrep,
-                        wasCroppedToSelection = cropResult.wasCropped,
-                        selectionCropRect = if (cropResult.wasCropped) cropResult.cropRectInSource else null,
-                        usedSecondPass = true
-                    )
-                } finally {
-                    answersPrep.recycleIfOwned()
-                    answersCrop.recycleIfOwned()
-                }
+                val pass2Answers = runAnswerAreaOcr(
+                    frame = frame,
+                    answerZone = activeAZone,
+                    questionZone = activeQZone,
+                    primaryQuestionBox = primaryQuestionBox,
+                    overlayRectsInBitmap = excludedRects
+                )
                 mergeQuestionAndAnswersPasses(
                     pass1Question = pass1Best,
                     pass2Answers = pass2Answers,
-                    primaryQuestionBox = primaryQuestionBox
+                    primaryQuestionBox = if (activeAZone != null) null else primaryQuestionBox
                 )
             }
         } finally {
-            cropResult.recycleIfOwned()
-            if (!maskedBitmap.isRecycled) {
-                maskedBitmap.recycle()
-            }
+            frame.recycle()
         }
     }
 
@@ -579,7 +673,7 @@ internal class FrameOcrProcessor {
         const val MAX_CAPTURE_EDGE_PX = 1600
 
         private val OVERLAY_UI_NOISE = Regex(
-            """^(?:Tap:\s*.+|QuizPilot(?:\s+Auto-Select)?|Offline\s*•\s*Math\s*Only|Online\s*•\s*(?:Connected|No\s*Internet)|Offline|Online|No\s*Net|Online\s*req|Select\s*Q|No\s*Q|Scan\s*Now|Solving\.{0,3}|Recognizing\.{0,3}|Scanning\.{0,3}|Paused|Ready|Copy|Exp|Edit\s*Q|Retry|Area|P-Area|T-Area|Auto:(?:ON|OFF|A11y|OK|Fail|Stop|\.{3})|OCR\s+\d+%|CACHED|PERM|TEMP|Answer\s+not\s+here|\d{2}:\d{2}(?::\d{2})?|REC(?:\s+\d{1,2}:\d{2})?|Recording\.{0,3}|Screen\s+recorder|Tap\s+to\s+stop)$""",
+            """^(?:Tap:\s*.+|QuizPilot(?:\s+Auto-Select)?|Offline\s*•\s*Math\s*Only|Online\s*•\s*(?:Connected|No\s*Internet)|Offline|Online|No\s*Net|Online\s*req|Select\s*Q|No\s*Q|Scan\s*Now|Solving\.{0,3}|Recognizing\.{0,3}|Scanning\.{0,3}|Paused|Ready|Copy|Exp|Edit\s*Q|Retry|Area|P-Area|T-Area|Edit\s*Area|QA|AA|Q-P|Q-T|A-P|A-T|Auto:(?:ON|OFF|A11y|OK|Fail|Stop|\.{3})|OCR\s+\d+%|CACHED|PERM|TEMP|Q-PERM|Q-TEMP|A-PERM|A-TEMP|Answer\s+not\s+here|\d{2}:\d{2}(?::\d{2})?|REC(?:\s+\d{1,2}:\d{2})?|Recording\.{0,3}|Screen\s+recorder|Tap\s+to\s+stop)$""",
             RegexOption.IGNORE_CASE
         )
         private val MCQ_OPTION_START = Regex("""^\(?[A-Da-d1-4]\s*[.):\]=]\s+.+$""")

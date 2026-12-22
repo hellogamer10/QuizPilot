@@ -29,8 +29,8 @@ import kotlin.math.min
  */
 class SelectionOverlayView(
     context: Context,
-    private val onModeChosen: (rect: RectF, screenW: Int, screenH: Int, mode: SelectionMode) -> Unit,
-    private val onEditSaved: (rect: RectF, screenW: Int, screenH: Int) -> Unit,
+    private val onModeChosen: (role: SelectionAreaRole, rect: RectF, screenW: Int, screenH: Int, mode: SelectionMode) -> Unit,
+    private val onEditSaved: (role: SelectionAreaRole, rect: RectF, screenW: Int, screenH: Int) -> Unit,
     private val onCancelled: () -> Unit
 ) : FrameLayout(context) {
 
@@ -40,7 +40,9 @@ class SelectionOverlayView(
 
     private var interactive: Boolean = false
     private var editingExisting: Boolean = false
-    private var activeZone: SelectionZone? = null
+    private var targetRole: SelectionAreaRole = SelectionAreaRole.QUESTION
+    private var questionZone: SelectionZone? = null
+    private var answerZone: SelectionZone? = null
     private val workingRect = RectF()
     private var hasWorkingRect = false
     private var dragHandle = DragHandle.NONE
@@ -143,11 +145,11 @@ class SelectionOverlayView(
         addView(drawSurface, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         hintLabel = TextView(context).apply {
-            text = "Drag one rectangle around the question & answers"
+            text = roleDrawHint(targetRole)
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dpInt(12f), dpInt(6f), dpInt(12f), dpInt(6f))
+            setPadding(dpInt(10f), dpInt(5f), dpInt(10f), dpInt(5f))
             setBackgroundColor(Color.argb(215, 15, 23, 42))
             visibility = GONE
         }
@@ -169,17 +171,17 @@ class SelectionOverlayView(
 
         btnPermanent = makePillButton("Permanent", COLOR_PERMANENT_GREEN) {
             if (hasWorkingRect && width > 0 && height > 0) {
-                onModeChosen(RectF(workingRect), width, height, SelectionMode.PERMANENT)
+                onModeChosen(targetRole, RectF(workingRect), width, height, SelectionMode.PERMANENT)
             }
         }
         btnTemporary = makePillButton("Temporary", COLOR_TEMPORARY_RED) {
             if (hasWorkingRect && width > 0 && height > 0) {
-                onModeChosen(RectF(workingRect), width, height, SelectionMode.TEMPORARY)
+                onModeChosen(targetRole, RectF(workingRect), width, height, SelectionMode.TEMPORARY)
             }
         }
         btnSaveEdit = makePillButton("Save", Color.parseColor("#3B82F6")) {
             if (hasWorkingRect && width > 0 && height > 0) {
-                onEditSaved(RectF(workingRect), width, height)
+                onEditSaved(targetRole, RectF(workingRect), width, height)
             }
         }
         btnRedraw = makePillButton("Redraw", Color.parseColor("#475569")) {
@@ -187,7 +189,7 @@ class SelectionOverlayView(
             hasWorkingRect = false
             workingRect.setEmpty()
             syncActionButtons()
-            hintLabel.text = "Drag one rectangle around the question & answers"
+            hintLabel.text = roleDrawHint(targetRole)
             drawSurface.invalidate()
         }
         btnCancel = makePillButton("Cancel", Color.parseColor("#334155")) {
@@ -232,27 +234,45 @@ class SelectionOverlayView(
         }
     }
 
+    private fun roleDrawHint(role: SelectionAreaRole): String = when (role) {
+        SelectionAreaRole.QUESTION -> "Drag rectangle around QUESTION (QA)"
+        SelectionAreaRole.ANSWER -> "Drag rectangle around ANSWERS (AA)"
+    }
+
+    private fun currentRoleZone(): SelectionZone? = when (targetRole) {
+        SelectionAreaRole.QUESTION -> questionZone
+        SelectionAreaRole.ANSWER -> answerZone
+    }
+
     fun updateState(
-        zone: SelectionZone?,
+        questionZone: SelectionZone?,
+        answerZone: SelectionZone?,
+        activeRole: SelectionAreaRole?,
         drawMode: Boolean,
         editMode: Boolean
     ) {
         val wasInteractive = interactive
         val wasEditing = editingExisting
-        activeZone = zone
-        interactive = drawMode || editMode
-        editingExisting = editMode && zone != null
+        val prevRole = targetRole
+        this.questionZone = questionZone
+        this.answerZone = answerZone
+        val nextRole = activeRole ?: SelectionAreaRole.QUESTION
+        targetRole = nextRole
+        val roleZone = currentRoleZone()
 
-        if (drawMode && (!wasInteractive || wasEditing)) {
+        interactive = drawMode || editMode
+        editingExisting = editMode && roleZone != null
+
+        if (drawMode && (!wasInteractive || wasEditing || prevRole != nextRole)) {
             hasWorkingRect = false
             workingRect.setEmpty()
-            hintLabel.text = "Drag one rectangle around the question & answers"
-        } else if (editMode && zone != null && (!wasEditing || !hasWorkingRect)) {
+            hintLabel.text = roleDrawHint(nextRole)
+        } else if (editMode && roleZone != null && (!wasEditing || !hasWorkingRect || prevRole != nextRole)) {
             if (width > 0 && height > 0) {
-                workingRect.set(zone.toScreenRectF(width, height))
+                workingRect.set(roleZone.toScreenRectF(width, height))
                 hasWorkingRect = true
             }
-            hintLabel.text = "Drag corners to resize or box to move"
+            hintLabel.text = "Edit ${nextRole.shortCode}: drag corners or box"
         } else if (!interactive) {
             hasWorkingRect = false
             workingRect.setEmpty()
@@ -264,6 +284,20 @@ class SelectionOverlayView(
         drawSurface.invalidate()
     }
 
+    fun updateState(
+        zone: SelectionZone?,
+        drawMode: Boolean,
+        editMode: Boolean
+    ) {
+        updateState(
+            questionZone = zone,
+            answerZone = null,
+            activeRole = SelectionAreaRole.QUESTION,
+            drawMode = drawMode,
+            editMode = editMode
+        )
+    }
+
     fun updateDiagnostics(data: CoordinateDiagnosticsData?) {
         diagnosticsData = data?.takeIf { it.enabled }
         drawSurface.invalidate()
@@ -271,8 +305,9 @@ class SelectionOverlayView(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (editingExisting && activeZone != null && w > 0 && h > 0) {
-            workingRect.set(activeZone!!.toScreenRectF(w, h))
+        val roleZone = currentRoleZone()
+        if (editingExisting && roleZone != null && w > 0 && h > 0) {
+            workingRect.set(roleZone.toScreenRectF(w, h))
             hasWorkingRect = true
         }
         drawSurface.invalidate()
@@ -373,55 +408,75 @@ class SelectionOverlayView(
     private fun renderRectangle(canvas: Canvas, w: Int, h: Int) {
         if (w <= 0 || h <= 0) return
 
-        val rect: RectF
-        val color: Int
-        val label: String
-
         if (interactive) {
             canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), scrimPaint)
+            // Render the OTHER locked zone faintly so the user can align QA and AA cleanly
+            val otherZone = if (targetRole == SelectionAreaRole.QUESTION) answerZone else questionZone
+            val otherPrefix = if (targetRole == SelectionAreaRole.QUESTION) "A" else "Q"
+            if (otherZone != null && otherZone.isValid()) {
+                val otherColor = if (otherZone.mode == SelectionMode.PERMANENT) COLOR_PERMANENT_GREEN else COLOR_TEMPORARY_RED
+                val otherLabel = "$otherPrefix-${if (otherZone.mode == SelectionMode.PERMANENT) "PERM" else "TEMP"}"
+                drawZoneBox(canvas, w, h, otherZone.toScreenRectF(w, h), otherColor, otherLabel, dashed = false, showHandles = false)
+            }
             if (!hasWorkingRect && workingRect.width() < 4f) return
-            rect = workingRect
-            color = when {
-                editingExisting && activeZone?.mode == SelectionMode.PERMANENT -> COLOR_PERMANENT_GREEN
-                editingExisting && activeZone?.mode == SelectionMode.TEMPORARY -> COLOR_TEMPORARY_RED
+            val roleZone = currentRoleZone()
+            val color = when {
+                editingExisting && roleZone?.mode == SelectionMode.PERMANENT -> COLOR_PERMANENT_GREEN
+                editingExisting && roleZone?.mode == SelectionMode.TEMPORARY -> COLOR_TEMPORARY_RED
                 else -> COLOR_DRAW_ACCENT
             }
-            label = if (editingExisting) "EDIT ${activeZone?.mode?.displayLabel?.uppercase() ?: ""}" else "SELECTION"
+            val label = if (editingExisting) {
+                "EDIT ${targetRole.shortCode} ${roleZone?.mode?.displayLabel?.uppercase() ?: ""}"
+            } else {
+                "DRAW ${targetRole.shortCode}"
+            }
+            drawZoneBox(canvas, w, h, workingRect, color, label, dashed = true, showHandles = hasWorkingRect)
         } else {
-            val z = activeZone?.takeIf { it.isValid() } ?: return
-            rect = z.toScreenRectF(w, h)
-            color = if (z.mode == SelectionMode.PERMANENT) COLOR_PERMANENT_GREEN else COLOR_TEMPORARY_RED
-            label = if (z.mode == SelectionMode.PERMANENT) "PERM" else "TEMP"
+            questionZone?.takeIf { it.isValid() }?.let { qz ->
+                val color = if (qz.mode == SelectionMode.PERMANENT) COLOR_PERMANENT_GREEN else COLOR_TEMPORARY_RED
+                val label = if (qz.mode == SelectionMode.PERMANENT) "Q-PERM" else "Q-TEMP"
+                drawZoneBox(canvas, w, h, qz.toScreenRectF(w, h), color, label, dashed = false, showHandles = false)
+            }
+            answerZone?.takeIf { it.isValid() }?.let { az ->
+                val color = if (az.mode == SelectionMode.PERMANENT) COLOR_PERMANENT_GREEN else COLOR_TEMPORARY_RED
+                val label = if (az.mode == SelectionMode.PERMANENT) "A-PERM" else "A-TEMP"
+                drawZoneBox(canvas, w, h, az.toScreenRectF(w, h), color, label, dashed = false, showHandles = false)
+            }
         }
+    }
 
-        // Single continuous rectangular box
+    private fun drawZoneBox(
+        canvas: Canvas,
+        w: Int,
+        h: Int,
+        rect: RectF,
+        color: Int,
+        label: String,
+        dashed: Boolean,
+        showHandles: Boolean
+    ) {
         canvas.drawRect(rect, dimBoxPaint)
         outlinePaint.color = Color.argb(145, Color.red(color), Color.green(color), Color.blue(color))
-        if (interactive) {
+        if (dashed) {
             dashedOutlinePaint.color = color
             canvas.drawRect(rect, dashedOutlinePaint)
         } else {
             canvas.drawRect(rect, outlinePaint)
         }
 
-        // Crisp L-shaped corners around ONE rectangle (no split boxes or gaps)
+        // Crisp L-shaped corners around the rectangle
         cornerPaint.color = color
         val arm = dp(20f).coerceAtMost(min(rect.width(), rect.height()) * 0.42f)
-        // Top-left
         canvas.drawLine(rect.left, rect.top, rect.left + arm, rect.top, cornerPaint)
         canvas.drawLine(rect.left, rect.top, rect.left, rect.top + arm, cornerPaint)
-        // Top-right
         canvas.drawLine(rect.right, rect.top, rect.right - arm, rect.top, cornerPaint)
         canvas.drawLine(rect.right, rect.top, rect.right, rect.top + arm, cornerPaint)
-        // Bottom-left
         canvas.drawLine(rect.left, rect.bottom, rect.left + arm, rect.bottom, cornerPaint)
         canvas.drawLine(rect.left, rect.bottom, rect.left, rect.bottom - arm, cornerPaint)
-        // Bottom-right
         canvas.drawLine(rect.right, rect.bottom, rect.right - arm, rect.bottom, cornerPaint)
         canvas.drawLine(rect.right, rect.bottom, rect.right, rect.bottom - arm, cornerPaint)
 
-        // Corner drag knobs only during interactive draw/edit
-        if (interactive && hasWorkingRect) {
+        if (showHandles) {
             val r = dp(7f)
             val corners = listOf(
                 rect.left to rect.top,
@@ -436,16 +491,15 @@ class SelectionOverlayView(
             }
         }
 
-        // Compact badge at top-left edge inside or right above rect
-        val padH = dp(6f)
+        val padH = dp(5f)
         val tw = badgeTextPaint.measureText(label)
         val bw = tw + padH * 2
-        val bh = dp(16f)
+        val bh = dp(15f)
         val by = if (rect.top - bh - dp(2f) >= 0f) rect.top - bh - dp(2f) else rect.top + dp(3f)
         val bx = rect.left.coerceIn(0f, (w - bw).coerceAtLeast(0f))
         badgeBgPaint.color = color
         canvas.drawRoundRect(bx, by, bx + bw, by + bh, dp(4f), dp(4f), badgeBgPaint)
-        canvas.drawText(label, bx + padH, by + bh - dp(4f), badgeTextPaint)
+        canvas.drawText(label, bx + padH, by + bh - dp(3.5f), badgeTextPaint)
     }
 
     private fun renderDiagnosticsOverlay(canvas: Canvas, w: Int, h: Int) {

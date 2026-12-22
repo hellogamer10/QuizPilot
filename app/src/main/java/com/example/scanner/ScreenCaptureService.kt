@@ -40,6 +40,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -85,6 +86,7 @@ class ScreenCaptureService : Service() {
     private var lastSavedSolutionKey: String? = null
     private var pendingForceScan: Boolean = false
     private var lastOcrOutput: OcrExtractionOutput? = null
+    private var lastAnswerOcrOutput: OcrExtractionOutput? = null
     private var selectionOverlayView: SelectionOverlayView? = null
     private var selectionOverlayAttached: Boolean = false
     private var selectionJob: Job? = null
@@ -207,7 +209,8 @@ class ScreenCaptureService : Service() {
             onTogglePause = { togglePause() },
             onToggleOnlineOffline = { toggleOnlineOfflineMode() },
             onToggleAutoSelect = { toggleAutoSelectFromOverlay() },
-            onSelectAreaPressed = { handleSelectAreaButtonPress() },
+            onQuestionAreaPressed = { handleAreaButtonPress(SelectionAreaRole.QUESTION) },
+            onAnswerAreaPressed = { handleAreaButtonPress(SelectionAreaRole.ANSWER) },
             onEditAreaPressed = {
                 SelectionZoneManager.enterEditMode()
                 syncSelectionOverlayWindow()
@@ -221,8 +224,16 @@ class ScreenCaptureService : Service() {
         )
 
         selectionJob = serviceScope.launch {
-            SelectionController.activeZone.collectLatest { zone ->
-                app.scannerSessionRepository.updateSelectionMode(zone?.mode ?: SelectionMode.NONE)
+            combine(
+                SelectionController.questionZone,
+                SelectionController.answerZone
+            ) { q, a -> q to a }.collectLatest { (qZone, aZone) ->
+                app.scannerSessionRepository.updateSelectionModes(
+                    questionMode = qZone?.mode ?: SelectionMode.NONE,
+                    answerMode = aZone?.mode ?: SelectionMode.NONE
+                )
+                lastOcrOutput = null
+                lastAnswerOcrOutput = null
                 frameProcessor.resetDeduplication()
                 SelectionController.snapshot(DisplayBoundsProvider.getScreenMetrics(this@ScreenCaptureService))
                 syncSelectionOverlayWindow()
@@ -319,21 +330,21 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    private fun handleSelectAreaButtonPress() {
-        val outcome = SelectionZoneManager.onSelectAreaButtonPressed()
+    private fun handleAreaButtonPress(role: SelectionAreaRole) {
+        val outcome = SelectionZoneManager.onAreaButtonPressed(role)
         when (outcome) {
             SelectButtonPressOutcome.OpenDrawMode -> {
                 syncSelectionOverlayWindow()
                 android.widget.Toast.makeText(
                     this,
-                    "Draw one rectangle, then pick Permanent (Green) or Temporary (Red).",
+                    "Draw ${role.displayLabel} (${role.shortCode}), then pick Permanent (Green) or Temporary (Red).",
                     android.widget.Toast.LENGTH_SHORT
                 ).show()
             }
             is SelectButtonPressOutcome.FirstPressArmed -> {
                 android.widget.Toast.makeText(
                     this,
-                    "Press Area again to clear ${outcome.mode.displayLabel} zone.",
+                    "Press ${role.shortCode} again to clear ${outcome.mode.displayLabel} area.",
                     android.widget.Toast.LENGTH_SHORT
                 ).show()
             }
@@ -341,7 +352,7 @@ class ScreenCaptureService : Service() {
                 syncSelectionOverlayWindow()
                 android.widget.Toast.makeText(
                     this,
-                    "${outcome.previousMode.displayLabel} area cleared.",
+                    "${role.shortCode} ${outcome.previousMode.displayLabel} area cleared.",
                     android.widget.Toast.LENGTH_SHORT
                 ).show()
             }
@@ -349,11 +360,13 @@ class ScreenCaptureService : Service() {
     }
 
     private fun syncSelectionOverlayWindow() {
-        val zone = SelectionController.getCurrentZone()
+        val questionZone = SelectionController.getQuestionZone()
+        val answerZone = SelectionController.getAnswerZone()
+        val activeRole = SelectionController.activeDrawRole.value
         val drawMode = SelectionController.isDrawModeActive.value
         val editMode = SelectionController.isEditModeActive.value
         val diagEnabled = CoordinateDiagnosticsState.enabled.value
-        val shouldShow = (zone != null || drawMode || editMode || diagEnabled) &&
+        val shouldShow = (questionZone != null || answerZone != null || drawMode || editMode || diagEnabled) &&
             currentSettings.overlayEnabled &&
             android.provider.Settings.canDrawOverlays(this)
 
@@ -394,14 +407,14 @@ class ScreenCaptureService : Service() {
         if (existing == null) {
             val created = SelectionOverlayView(
                 context = this,
-                onModeChosen = { rect, sw, sh, mode ->
+                onModeChosen = { role, rect, sw, sh, mode ->
                     val currentFp = app.scannerSessionRepository.snapshot.value.latestResult?.fingerprint
-                    SelectionController.setSelectionFromScreenRect(rect, sw, sh, mode, currentFp)
+                    SelectionController.setSelectionFromScreenRect(rect, sw, sh, mode, currentFp, role = role)
                     frameProcessor.resetDeduplication()
                     syncSelectionOverlayWindow()
                 },
-                onEditSaved = { rect, sw, sh ->
-                    SelectionController.updateSelectionRect(rect, sw, sh)
+                onEditSaved = { role, rect, sw, sh ->
+                    SelectionController.updateSelectionRect(rect, sw, sh, role)
                     SelectionController.exitInteractiveModes()
                     frameProcessor.resetDeduplication()
                     syncSelectionOverlayWindow()
@@ -411,13 +424,13 @@ class ScreenCaptureService : Service() {
                     syncSelectionOverlayWindow()
                 }
             )
-            created.updateState(zone, drawMode, editMode)
+            created.updateState(questionZone, answerZone, activeRole, drawMode, editMode)
             created.updateDiagnostics(CoordinateDiagnosticsState.state.value)
             selectionOverlayView = created
             selectionOverlayAttached = runCatching { wm.addView(created, lp); true }.getOrDefault(false)
             newlyAdded = selectionOverlayAttached
         } else {
-            existing.updateState(zone, drawMode, editMode)
+            existing.updateState(questionZone, answerZone, activeRole, drawMode, editMode)
             existing.updateDiagnostics(CoordinateDiagnosticsState.state.value)
             if (selectionOverlayAttached) {
                 runCatching { wm.updateViewLayout(existing, lp) }
@@ -781,16 +794,17 @@ class ScreenCaptureService : Service() {
                 if (image != null) return@repeat
             }
         }
-        val activeZone = SelectionController.getCurrentZone()
+        val questionZone = SelectionController.getQuestionZone()
+        val answerZone = SelectionController.getAnswerZone()
+        val selectionIdentityKey = SelectionZoneManager.combinedIdentityKey()
         val screenMetrics = DisplayBoundsProvider.getScreenMetrics(this, captureWidth, captureHeight)
         SelectionController.snapshot(screenMetrics)
 
-        // Reuse the last captured frame on static quiz screens when the user taps Scan Now.
-        // Moving the overlay NEVER invalidates a cached screen frame because overlay position
-        // and OCR selection coordinates are completely independent.
+        // Reuse the last captured OCR results on static quiz screens when the user taps Scan Now.
         val canReuseCachedFrame = image == null && forceScan && lastOcrOutput != null
-        val cachedFallback = if (canReuseCachedFrame) lastOcrOutput else null
-        if (image == null && cachedFallback == null) {
+        val cachedQuestionFallback = if (canReuseCachedFrame) lastOcrOutput else null
+        val cachedAnswerFallback = if (canReuseCachedFrame) lastAnswerOcrOutput else null
+        if (image == null && cachedQuestionFallback == null) {
             if (forceScan) {
                 OverlayTouchDiagnostics.record(
                     FloatingOverlayController.CTRL_SCAN_NOW,
@@ -807,90 +821,92 @@ class ScreenCaptureService : Service() {
         }
 
         isScanInProgress = true
+        var preparedFrame: PreparedCapturedFrame? = null
         try {
             if (!forceScan) {
                 app.scannerSessionRepository.updateStatus(ScannerStatus.RECOGNISING)
             }
-            val ocrOutput = if (image != null) {
+
+            var overlayBitmapRects: List<Rect> = emptyList()
+            val questionOcr = if (image != null) {
                 val activeImage = image
                 val overlaySnapshot = OverlayBoundsSnapshot(
                     rootBoundsScreen = overlayController?.getOverlayBoundsOnScreen(),
                     visibleRectsScreen = overlayController?.getOverlayVisibleRectsOnScreen().orEmpty(),
                     isVisible = overlayController?.rootContainer != null
                 )
-                val overlayBitmapRects = analysisController.mapOverlayScreenRectsToBitmap(
+                overlayBitmapRects = analysisController.mapOverlayScreenRectsToBitmap(
                     overlayBounds = overlaySnapshot,
                     bitmapWidth = captureWidth,
                     bitmapHeight = captureHeight,
                     metrics = screenMetrics
                 )
 
-                val fresh = try {
+                val frame = try {
                     withContext(Dispatchers.Default) {
-                        frameProcessor.processImage(
+                        frameProcessor.prepareCapturedFrame(
                             image = activeImage,
                             forceScan = forceScan,
                             overlayRectsInBitmap = overlayBitmapRects,
-                            selectionZone = activeZone
+                            selectionIdentityKey = selectionIdentityKey
                         )
                     }
                 } finally {
-                    // Close image immediately after OCR so ImageReader buffers stay free for verification
+                    // Close MediaProjection Image immediately so buffer slots stay free
                     runCatching { activeImage.close() }
                     image = null
                 }
-                if (!fresh.skippedDuplicate) {
-                    lastOcrOutput = fresh
-                }
-                fresh
-            } else {
-                cachedFallback!!.copy(skippedDuplicate = false)
-            }
 
-            if (ocrOutput.skippedDuplicate) {
-                app.scannerSessionRepository.updateStatus(
-                    if (isPaused) ScannerStatus.PAUSED else ScannerStatus.SCANNING
-                )
-                return false
+                if (frame.skippedDuplicate) {
+                    app.scannerSessionRepository.updateStatus(
+                        if (isPaused) ScannerStatus.PAUSED else ScannerStatus.SCANNING
+                    )
+                    return false
+                }
+
+                preparedFrame = frame
+                // Stage 1: OCR strictly the Question Area (QA) FIRST before solving or scanning Answer Area.
+                val qRes = withContext(Dispatchers.Default) {
+                    frameProcessor.runQuestionAreaOcr(
+                        frame = frame,
+                        questionZone = questionZone,
+                        overlayRectsInBitmap = overlayBitmapRects
+                    )
+                }
+                lastOcrOutput = qRes
+                qRes
+            } else {
+                cachedQuestionFallback!!.copy(skippedDuplicate = false)
             }
 
             app.scannerSessionRepository.updateOcrMetadata(
-                confidence = ocrOutput.averageConfidence,
-                warning = ocrOutput.mathValidationWarning,
-                needsConfirmation = ocrOutput.needsUserConfirmation
+                confidence = questionOcr.averageConfidence,
+                warning = questionOcr.mathValidationWarning,
+                needsConfirmation = questionOcr.needsUserConfirmation
             )
-            if (ocrOutput.usedDedicatedAnswersPass) {
-                OverlayTouchDiagnostics.record(
-                    "ocr_two_pass",
-                    "PASS2_ANSWERS",
-                    consumed = true,
-                    detail = "lines=${ocrOutput.lines.size},ansTokens=${ocrOutput.pass2AnswerTokensCount}"
-                )
-            }
 
-            // If user restricted OCR to a selection rectangle and NOTHING was found inside,
-            // strictly show exact message "Answer not here" (NEVER silently fall back to full screen).
-            if (activeZone != null && ocrOutput.lines.isEmpty()) {
-                answerSelectionCoordinator.onAnswerInvalidated("No question detected inside selection area")
+            // If QA was explicitly bounded and NOTHING was read inside QA, stop without scanning AA.
+            if (questionZone != null && questionOcr.lines.isEmpty()) {
+                answerSelectionCoordinator.onAnswerInvalidated("No question detected inside QA selection area")
                 activeSelectionJob?.cancel()
                 activeSelectionJob = null
                 app.scannerSessionRepository.publishAnswerNotHere()
                 return false
             }
 
+            // Stage 2: Calculate the answer from Question Area OCR BEFORE touching Answer Area.
             app.scannerSessionRepository.updateStatus(ScannerStatus.SOLVING)
             val settingsSnapshot = currentSettings
             val solveDispatcher = if (settingsSnapshot.offlineOnlyMode) Dispatchers.Default else Dispatchers.IO
 
-            // Cancel obsolete in-flight solve before launching a new one
             activeSolveJob?.cancel()
             val outcome = coroutineScope {
                 val deferred = async(solveDispatcher) {
                     QuizSolverCoordinator.solveFromOcrLines(
-                        lines = ocrOutput.lines,
-                        frameWidth = ocrOutput.bitmapWidth,
-                        frameHeight = ocrOutput.bitmapHeight,
-                        lineConfidences = ocrOutput.lineConfidences,
+                        lines = questionOcr.lines,
+                        frameWidth = questionOcr.bitmapWidth,
+                        frameHeight = questionOcr.bitmapHeight,
+                        lineConfidences = questionOcr.lineConfidences,
                         selectedSubjectOverride = settingsSnapshot.selectedSubject,
                         offlineOnlyMode = settingsSnapshot.offlineOnlyMode,
                         angleUnitDegrees = settingsSnapshot.angleUnitDegrees,
@@ -899,8 +915,8 @@ class ScreenCaptureService : Service() {
                         historyRepository = app.historyRepository,
                         aiProviderManager = app.aiProviderManager,
                         forceFresh = forceFresh,
-                        respectSelectionBounds = activeZone != null,
-                        selectionZoneKey = activeZone?.identityKey()
+                        respectSelectionBounds = questionZone != null,
+                        selectionZoneKey = selectionIdentityKey
                     )
                 }
                 activeSolveJob = deferred
@@ -919,38 +935,87 @@ class ScreenCaptureService : Service() {
             when (outcome) {
                 is QuizSolverCoordinator.OcrSolveOutcome.Solved -> {
                     val best = outcome.candidates.firstOrNull() ?: return false
-                    // Auto-reset Temporary (red) zone ONLY on a genuinely new question fingerprint.
-                    // Permanent (green) zone never auto-resets.
+                    // Auto-reset Temporary (red) QA/AA zones independently on a genuinely new question fingerprint.
+                    // Permanent (green) zones never auto-reset.
                     val autoClearedTemp = SelectionZoneManager.onQuestionFingerprintDetected(best.solution.fingerprint)
                     if (autoClearedTemp) {
                         syncSelectionOverlayWindow()
                     }
+                    val effectiveQZone = SelectionController.getQuestionZone()
+                    val effectiveAZone = SelectionController.getAnswerZone()
                     answerSelectionCoordinator.onQuestionChanged(best.solution.fingerprint)
 
-                    if (activeZone != null) {
-                        val distinctOptionCount = AnswerOptionFinder.countDistinctOptionCandidates(
-                            tokens = ocrOutput.answerTokens,
-                            questionBox = best.boundingBox
+                    // Stage 3: ONLY AFTER calculating the answer, OCR the Answer Area (AA) and match!
+                    val answerOcr = if (preparedFrame != null) {
+                        withContext(Dispatchers.Default) {
+                            frameProcessor.runAnswerAreaOcr(
+                                frame = preparedFrame,
+                                answerZone = effectiveAZone,
+                                questionZone = effectiveQZone,
+                                primaryQuestionBox = best.boundingBox,
+                                overlayRectsInBitmap = overlayBitmapRects
+                            )
+                        }.also { lastAnswerOcrOutput = it }
+                    } else {
+                        cachedAnswerFallback
+                    }
+
+                    val combinedOcr = if (answerOcr != null) {
+                        FrameOcrProcessor.mergeQuestionAndAnswersPasses(
+                            pass1Question = questionOcr,
+                            pass2Answers = answerOcr,
+                            primaryQuestionBox = if (effectiveAZone != null) null else best.boundingBox
                         )
-                        val overlayRects = overlayController?.getOverlayVisibleRectsOnScreen().orEmpty()
-                        val ocrOptionMatch = if (distinctOptionCount >= 1) {
+                    } else {
+                        questionOcr
+                    }
+
+                    if (answerOcr != null) {
+                        OverlayTouchDiagnostics.record(
+                            "ocr_two_pass",
+                            "STAGE2_ANSWER_AREA",
+                            consumed = true,
+                            detail = "aaZone=${effectiveAZone != null},aaLines=${answerOcr.lines.size},aaTokens=${answerOcr.answerTokens.size}"
+                        )
+                    }
+
+                    val overlayRects = overlayController?.getOverlayVisibleRectsOnScreen().orEmpty()
+                    val finderQuestionBox = if (effectiveAZone != null) null else best.boundingBox
+                    val optionTokensForSelection = if (effectiveAZone != null && answerOcr != null) {
+                        answerOcr.answerTokens
+                    } else {
+                        combinedOcr.answerTokens
+                    }
+
+                    if (effectiveAZone != null || effectiveQZone != null) {
+                        val activeMatchZone = effectiveAZone ?: effectiveQZone!!
+                        val distinctOptionCount = AnswerOptionFinder.countDistinctOptionCandidates(
+                            tokens = optionTokensForSelection,
+                            questionBox = finderQuestionBox
+                        )
+                        val aaNonEmptyLineCount = if (effectiveAZone != null) {
+                            answerOcr?.lines?.size ?: 0
+                        } else 0
+                        val hasInspectableOptions = distinctOptionCount >= 1 || aaNonEmptyLineCount >= 1
+                        val ocrOptionMatch = if (hasInspectableOptions) {
                             AnswerOptionFinder.findBestAnswerOption(
                                 solution = best.solution,
-                                questionBox = best.boundingBox,
-                                tokens = ocrOutput.answerTokens,
-                                bitmapWidth = ocrOutput.bitmapWidth,
-                                bitmapHeight = ocrOutput.bitmapHeight,
+                                questionBox = finderQuestionBox,
+                                tokens = optionTokensForSelection,
+                                bitmapWidth = combinedOcr.bitmapWidth,
+                                bitmapHeight = combinedOcr.bitmapHeight,
                                 screenWidth = screenMetrics.rawWidthPx,
                                 screenHeight = screenMetrics.rawHeightPx,
                                 overlayScreenRects = overlayRects
                             )
                         } else null
+
                         val a11yZoneMatch = if (ocrOptionMatch == null && AccessibilityServiceState.isConnected.value) {
-                            val qScreenRect = best.boundingBox?.let {
+                            val qScreenRect = finderQuestionBox?.let {
                                 CoordinateConverter.bitmapRectToScreenRect(
                                     bitmapRect = it,
-                                    bitmapWidth = ocrOutput.bitmapWidth,
-                                    bitmapHeight = ocrOutput.bitmapHeight,
+                                    bitmapWidth = combinedOcr.bitmapWidth,
+                                    bitmapHeight = combinedOcr.bitmapHeight,
                                     metrics = screenMetrics
                                 )
                             }
@@ -960,7 +1025,7 @@ class ScreenCaptureService : Service() {
                                 overlayScreenRects = overlayRects,
                                 preferredScreenPoint = null
                             )?.takeIf { inspection ->
-                                activeZone.overlaps(
+                                activeMatchZone.overlaps(
                                     other = inspection.boundsInScreen,
                                     screenWidth = screenMetrics.rawWidthPx,
                                     screenHeight = screenMetrics.rawHeightPx
@@ -968,9 +1033,12 @@ class ScreenCaptureService : Service() {
                             }
                         } else null
 
-                        if (distinctOptionCount >= 2 && ocrOptionMatch == null && a11yZoneMatch == null) {
+                        if ((distinctOptionCount >= 2 || aaNonEmptyLineCount >= 2) &&
+                            ocrOptionMatch == null &&
+                            a11yZoneMatch == null
+                        ) {
                             answerSelectionCoordinator.onAnswerInvalidated(
-                                "Solved answer not present among options in selected area"
+                                "Calculated answer not present inside selected Answer Area"
                             )
                             activeSelectionJob?.cancel()
                             activeSelectionJob = null
@@ -1012,15 +1080,15 @@ class ScreenCaptureService : Service() {
 
                     val selectionInput = SelectionInputSnapshot(
                         solution = best.solution,
-                        ocrLines = ocrOutput.lines,
-                        answerTokens = ocrOutput.answerTokens,
-                        questionBoxInBitmap = best.boundingBox,
-                        bitmapWidth = ocrOutput.bitmapWidth,
-                        bitmapHeight = ocrOutput.bitmapHeight,
-                        ocrAverageConfidence = ocrOutput.averageConfidence,
-                        isOcrLowConfidence = ocrOutput.isLowConfidence,
-                        needsUserConfirmation = ocrOutput.needsUserConfirmation,
-                        hasAmbiguousOperator = ocrOutput.hasAmbiguousOperator,
+                        ocrLines = combinedOcr.lines,
+                        answerTokens = optionTokensForSelection,
+                        questionBoxInBitmap = finderQuestionBox,
+                        bitmapWidth = combinedOcr.bitmapWidth,
+                        bitmapHeight = combinedOcr.bitmapHeight,
+                        ocrAverageConfidence = questionOcr.averageConfidence,
+                        isOcrLowConfidence = questionOcr.isLowConfidence,
+                        needsUserConfirmation = questionOcr.needsUserConfirmation,
+                        hasAmbiguousOperator = questionOcr.hasAmbiguousOperator,
                         isAnswerValid = best.solution.answer.isNotBlank()
                     )
 
@@ -1067,7 +1135,7 @@ class ScreenCaptureService : Service() {
                     answerSelectionCoordinator.onAnswerInvalidated("No question detected on screen")
                     activeSelectionJob?.cancel()
                     activeSelectionJob = null
-                    if (activeZone != null) {
+                    if (questionZone != null) {
                         app.scannerSessionRepository.publishAnswerNotHere()
                     } else {
                         app.scannerSessionRepository.publishNoQuestionFound()
@@ -1083,6 +1151,7 @@ class ScreenCaptureService : Service() {
             )
             return false
         } finally {
+            preparedFrame?.recycle()
             isScanInProgress = false
             runCatching { image?.close() }
             if (pendingForceScan && mediaProjection != null) {
@@ -1198,6 +1267,7 @@ class ScreenCaptureService : Service() {
 
     private fun releaseCaptureResources() {
         lastOcrOutput = null
+        lastAnswerOcrOutput = null
         pendingForceScan = false
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null

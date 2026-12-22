@@ -134,14 +134,16 @@ class OverhaulRegressionTest {
     @Test
     fun t02_t03_tapsWorkAcrossAllRequiredIntervalsUpTo30s() {
         var scans = 0
-        var areaClicks = 0
+        var qaClicks = 0
+        var aaClicks = 0
         var modeClicks = 0
         val controller = FloatingOverlayController(
             context = app,
             onScanNow = { scans++ },
             onTogglePause = {},
             onToggleOnlineOffline = { modeClicks++ },
-            onSelectAreaPressed = { areaClicks++ },
+            onQuestionAreaPressed = { qaClicks++ },
+            onAnswerAreaPressed = { aaClicks++ },
             onCloseOverlay = {}
         )
         val root = layoutOverlay(controller)
@@ -157,11 +159,13 @@ class OverhaulRegressionTest {
             shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(delta))
             t += delta
             sendTap(root, controller.scanButtonView!!, t)
-            sendTap(root, controller.selectAreaButtonView!!, t + 100L)
-            sendTap(root, controller.modeToggleButton!!, t + 200L)
+            sendTap(root, controller.qaButtonView!!, t + 80L)
+            sendTap(root, controller.aaButtonView!!, t + 160L)
+            sendTap(root, controller.modeToggleButton!!, t + 240L)
         }
         assertEquals("Every Scan tap must execute", intervalsMs.size, scans)
-        assertEquals("Every Area tap must execute", intervalsMs.size, areaClicks)
+        assertEquals("Every QA tap must execute", intervalsMs.size, qaClicks)
+        assertEquals("Every AA tap must execute", intervalsMs.size, aaClicks)
         assertEquals("Every Mode tap must execute", intervalsMs.size, modeClicks)
     }
 

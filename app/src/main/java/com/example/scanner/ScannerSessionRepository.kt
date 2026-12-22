@@ -36,6 +36,8 @@ data class ScannerUiSnapshot(
     val lastOcrConfidence: Float? = null,
     val lastOcrWarning: String? = null,
     val activeSelectionMode: SelectionMode = SelectionMode.NONE,
+    val questionSelectionMode: SelectionMode = SelectionMode.NONE,
+    val answerSelectionMode: SelectionMode = SelectionMode.NONE,
     val needsQuestionConfirmation: Boolean = false,
     val autoSelectStatus: AutoSelectStatus = AutoSelectStatus.READY,
     val autoSelectDiagnostic: AnswerSelectionDiagnostic = AnswerSelectionDiagnostic(),
@@ -241,7 +243,22 @@ class ScannerSessionRepository {
     }
 
     fun updateSelectionMode(mode: SelectionMode) {
-        _snapshot.update { it.copy(activeSelectionMode = mode) }
+        _snapshot.update {
+            it.copy(
+                activeSelectionMode = mode,
+                questionSelectionMode = mode
+            )
+        }
+    }
+
+    fun updateSelectionModes(questionMode: SelectionMode, answerMode: SelectionMode) {
+        _snapshot.update {
+            it.copy(
+                questionSelectionMode = questionMode,
+                answerSelectionMode = answerMode,
+                activeSelectionMode = if (questionMode != SelectionMode.NONE) questionMode else answerMode
+            )
+        }
     }
 
     fun publishAnswerNotHere(evaluatedSummary: String? = null) {

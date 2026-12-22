@@ -19,6 +19,9 @@ import kotlin.math.roundToInt
 object SelectionController {
 
     val activeZone: StateFlow<SelectionZone?> get() = SelectionZoneManager.activeZone
+    val questionZone: StateFlow<SelectionZone?> get() = SelectionZoneManager.questionZone
+    val answerZone: StateFlow<SelectionZone?> get() = SelectionZoneManager.answerZone
+    val activeDrawRole: StateFlow<SelectionAreaRole?> get() = SelectionZoneManager.activeDrawRole
     val isDrawModeActive: StateFlow<Boolean> get() = SelectionZoneManager.isDrawModeActive
     val isEditModeActive: StateFlow<Boolean> get() = SelectionZoneManager.isEditModeActive
 
@@ -26,7 +29,12 @@ object SelectionController {
         SelectionZoneManager.attach(context)
     }
 
-    fun getCurrentZone(): SelectionZone? = SelectionZoneManager.getCurrentZone()
+    fun getQuestionZone(): SelectionZone? = SelectionZoneManager.getQuestionZone()
+
+    fun getAnswerZone(): SelectionZone? = SelectionZoneManager.getAnswerZone()
+
+    fun getCurrentZone(role: SelectionAreaRole? = null): SelectionZone? =
+        SelectionZoneManager.getCurrentZone(role)
 
     fun snapshot(screenMetrics: ScreenMetricsSnapshot): SelectionBoundsSnapshot {
         val zone = getCurrentZone()
@@ -59,39 +67,62 @@ object SelectionController {
         screenWidth: Int,
         screenHeight: Int,
         mode: SelectionMode,
-        ownerQuestionFingerprint: String? = null
+        ownerQuestionFingerprint: String? = null,
+        role: SelectionAreaRole = SelectionAreaRole.QUESTION
     ): SelectionZone? {
         val saved = SelectionZoneManager.setZoneFromScreenRect(
             rect = rect,
             screenWidth = screenWidth,
             screenHeight = screenHeight,
             mode = mode,
-            ownerQuestionFingerprint = ownerQuestionFingerprint
+            ownerQuestionFingerprint = ownerQuestionFingerprint,
+            role = role
         )
         publishDiagnostics(screenWidth, screenHeight)
         return saved
     }
 
-    fun updateSelectionRect(rect: RectF, screenWidth: Int, screenHeight: Int): SelectionZone? {
-        val updated = SelectionZoneManager.updateZoneRect(rect, screenWidth, screenHeight)
+    fun updateSelectionRect(
+        rect: RectF,
+        screenWidth: Int,
+        screenHeight: Int,
+        role: SelectionAreaRole = SelectionZoneManager.activeDrawRole.value
+            ?: if (getQuestionZone() != null) SelectionAreaRole.QUESTION else SelectionAreaRole.ANSWER
+    ): SelectionZone? {
+        val updated = SelectionZoneManager.updateZoneRect(rect, screenWidth, screenHeight, role)
         publishDiagnostics(screenWidth, screenHeight)
         return updated
+    }
+
+    fun onQuestionButtonPressed(nowElapsedMs: Long = SystemClock.elapsedRealtime()): SelectButtonPressOutcome {
+        return SelectionZoneManager.onQuestionAreaButtonPressed(nowElapsedMs)
+    }
+
+    fun onAnswerButtonPressed(nowElapsedMs: Long = SystemClock.elapsedRealtime()): SelectButtonPressOutcome {
+        return SelectionZoneManager.onAnswerAreaButtonPressed(nowElapsedMs)
     }
 
     fun onSelectButtonPressed(nowElapsedMs: Long = SystemClock.elapsedRealtime()): SelectButtonPressOutcome {
         return SelectionZoneManager.onSelectAreaButtonPressed(nowElapsedMs)
     }
 
-    fun enterEditMode() {
-        SelectionZoneManager.enterEditMode()
+    fun enterEditMode(
+        role: SelectionAreaRole = SelectionZoneManager.activeDrawRole.value
+            ?: if (getQuestionZone() != null) SelectionAreaRole.QUESTION else SelectionAreaRole.ANSWER
+    ) {
+        SelectionZoneManager.enterEditMode(role)
     }
 
     fun exitInteractiveModes() {
         SelectionZoneManager.exitInteractiveModes()
     }
 
-    fun clearSelection(screenWidth: Int = 0, screenHeight: Int = 0) {
-        SelectionZoneManager.clearZone()
+    fun clearSelection(
+        screenWidth: Int = 0,
+        screenHeight: Int = 0,
+        role: SelectionAreaRole? = null
+    ) {
+        SelectionZoneManager.clearZone(role)
         if (screenWidth > 0 && screenHeight > 0) {
             publishDiagnostics(screenWidth, screenHeight)
         } else {

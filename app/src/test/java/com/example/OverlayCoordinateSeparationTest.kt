@@ -73,7 +73,8 @@ class OverlayCoordinateSeparationTest {
         val scanCount: AtomicInteger,
         val pauseCount: AtomicInteger,
         val modeCount: AtomicInteger,
-        val selectAreaCount: AtomicInteger,
+        val qaAreaCount: AtomicInteger,
+        val aaAreaCount: AtomicInteger,
         val closeCount: AtomicInteger
     )
 
@@ -81,7 +82,8 @@ class OverlayCoordinateSeparationTest {
         val scanCount = AtomicInteger(0)
         val pauseCount = AtomicInteger(0)
         val modeCount = AtomicInteger(0)
-        val selectAreaCount = AtomicInteger(0)
+        val qaAreaCount = AtomicInteger(0)
+        val aaAreaCount = AtomicInteger(0)
         val closeCount = AtomicInteger(0)
 
         val controller = FloatingOverlayController(
@@ -89,7 +91,8 @@ class OverlayCoordinateSeparationTest {
             onScanNow = { scanCount.incrementAndGet() },
             onTogglePause = { pauseCount.incrementAndGet() },
             onToggleOnlineOffline = { modeCount.incrementAndGet() },
-            onSelectAreaPressed = { selectAreaCount.incrementAndGet() },
+            onQuestionAreaPressed = { qaAreaCount.incrementAndGet() },
+            onAnswerAreaPressed = { aaAreaCount.incrementAndGet() },
             onCloseOverlay = { closeCount.incrementAndGet() }
         )
         val (root, lp) = controller.buildOverlayViewTree()
@@ -101,7 +104,7 @@ class OverlayCoordinateSeparationTest {
             )
         )
         measureAndLayout(root, lp.x, lp.y, screenW, screenH)
-        return Harness(controller, root, lp, scanCount, pauseCount, modeCount, selectAreaCount, closeCount)
+        return Harness(controller, root, lp, scanCount, pauseCount, modeCount, qaAreaCount, aaAreaCount, closeCount)
     }
 
     private fun measureAndLayout(root: ViewGroup, x: Int, y: Int, screenW: Int, screenH: Int) {
@@ -109,7 +112,7 @@ class OverlayCoordinateSeparationTest {
             View.MeasureSpec.makeMeasureSpec(screenW, View.MeasureSpec.AT_MOST),
             View.MeasureSpec.makeMeasureSpec(screenH, View.MeasureSpec.AT_MOST)
         )
-        val w = root.measuredWidth.coerceAtLeast(320)
+        val w = root.measuredWidth.coerceAtLeast(48)
         val h = root.measuredHeight.coerceAtLeast(96)
         root.layout(x, y, x + w, y + h)
         shadowOf(Looper.getMainLooper()).idle()
@@ -173,7 +176,8 @@ class OverlayCoordinateSeparationTest {
         val scanBtn = harness.controller.scanButtonView!!
         val pauseBtn = harness.controller.pauseButtonView!!
         val modeBtn = harness.controller.modeToggleButton!!
-        val areaBtn = harness.controller.selectAreaButtonView!!
+        val qaBtn = harness.controller.qaButtonView!!
+        val aaBtn = harness.controller.aaButtonView!!
         val closeBtn = harness.controller.closeButtonView!!
 
         for (i in 0 until 100) {
@@ -182,7 +186,8 @@ class OverlayCoordinateSeparationTest {
             dispatchTap(harness.root, scanBtn, t); t += 120L
             dispatchTap(harness.root, pauseBtn, t); t += 120L
             dispatchTap(harness.root, modeBtn, t); t += 120L
-            dispatchTap(harness.root, areaBtn, t); t += 120L
+            dispatchTap(harness.root, qaBtn, t); t += 120L
+            dispatchTap(harness.root, aaBtn, t); t += 120L
             dispatchTap(harness.root, closeBtn, t); t += 120L
         }
 
@@ -198,14 +203,16 @@ class OverlayCoordinateSeparationTest {
                 "scan=${harness.scanCount.get()}/100, " +
                 "pause=${harness.pauseCount.get()}/100, " +
                 "mode=${harness.modeCount.get()}/100, " +
-                "area=${harness.selectAreaCount.get()}/100, " +
+                "qa=${harness.qaAreaCount.get()}/100, " +
+                "aa=${harness.aaAreaCount.get()}/100, " +
                 "close=${harness.closeCount.get()}/100"
         )
 
         assertEquals(100, harness.scanCount.get())
         assertEquals(100, harness.pauseCount.get())
         assertEquals(100, harness.modeCount.get())
-        assertEquals(100, harness.selectAreaCount.get())
+        assertEquals(100, harness.qaAreaCount.get())
+        assertEquals(100, harness.aaAreaCount.get())
         assertEquals(100, harness.closeCount.get())
     }
 
