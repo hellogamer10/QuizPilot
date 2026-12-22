@@ -1078,6 +1078,42 @@ class ScreenCaptureService : Service() {
                         answerSelectionCoordinator.resetFingerprintState(best.solution.fingerprint)
                     }
 
+                    val primaryStemConf = best.rawText.lines()
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .mapNotNull { line ->
+                            val c = questionOcr.lineConfidences[line]
+                            val hasContent = line.any { it.isDigit() } || line.contains('÷') || line.contains('?')
+                            if (c != null && hasContent) c else null
+                        }
+                        .maxOrNull()
+                        ?: best.solution.confidence
+                        ?: questionOcr.lineConfidences[best.rawText]
+                    val hasValidatorIssue = questionOcr.hasAmbiguousOperator || !questionOcr.mathValidationWarning.isNullOrBlank()
+                    val isCleanExplicitDivision = !hasValidatorIssue &&
+                        best.solution.verificationStatus == com.example.knowledge.VerificationStatus.LOCAL_DETERMINISTIC &&
+                        (best.rawText.contains('÷') || best.solution.originalRecognizedExpression?.contains('÷') == true) &&
+                        !questionOcr.originalRecognizedLines.any { it.contains(':') }
+                    val resolvedOcrConf = when {
+                        !hasValidatorIssue && primaryStemConf != null && primaryStemConf > questionOcr.averageConfidence ->
+                            primaryStemConf
+                        isCleanExplicitDivision && (primaryStemConf ?: questionOcr.averageConfidence) >= 0.58f ->
+                            maxOf(primaryStemConf ?: questionOcr.averageConfidence, questionOcr.averageConfidence, 0.78f)
+                        else -> questionOcr.averageConfidence
+                    }
+                    val resolvedNeedsConfirm = hasValidatorIssue ||
+                        (questionOcr.needsUserConfirmation && resolvedOcrConf < MathOcrValidator.CONFIRMATION_THRESHOLD)
+                    val resolvedLowConf = hasValidatorIssue ||
+                        (questionOcr.isLowConfidence && resolvedOcrConf < MathOcrValidator.LOW_CONFIDENCE_THRESHOLD)
+
+                    if (!resolvedNeedsConfirm && resolvedOcrConf > questionOcr.averageConfidence) {
+                        app.scannerSessionRepository.updateOcrMetadata(
+                            confidence = resolvedOcrConf,
+                            warning = questionOcr.mathValidationWarning,
+                            needsConfirmation = false
+                        )
+                    }
+
                     val selectionInput = SelectionInputSnapshot(
                         solution = best.solution,
                         ocrLines = combinedOcr.lines,
@@ -1085,9 +1121,9 @@ class ScreenCaptureService : Service() {
                         questionBoxInBitmap = finderQuestionBox,
                         bitmapWidth = combinedOcr.bitmapWidth,
                         bitmapHeight = combinedOcr.bitmapHeight,
-                        ocrAverageConfidence = questionOcr.averageConfidence,
-                        isOcrLowConfidence = questionOcr.isLowConfidence,
-                        needsUserConfirmation = questionOcr.needsUserConfirmation,
+                        ocrAverageConfidence = resolvedOcrConf,
+                        isOcrLowConfidence = resolvedLowConf,
+                        needsUserConfirmation = resolvedNeedsConfirm,
                         hasAmbiguousOperator = questionOcr.hasAmbiguousOperator,
                         isAnswerValid = best.solution.answer.isNotBlank()
                     )

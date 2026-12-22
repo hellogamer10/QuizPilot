@@ -24,10 +24,12 @@ import com.example.math.MathSolveResult
 import com.example.scanner.AccessibilityServiceState
 import com.example.scanner.AnswerOptionFinder
 import com.example.scanner.AutoSelectStatus
+import com.example.scanner.DivisionSymbolAnalyzer
 import com.example.scanner.FloatingOverlayController
 import com.example.scanner.FrameOcrProcessor
 import com.example.scanner.MainQuestionDetector
 import com.example.scanner.MainQuestionSelection
+import com.example.scanner.MathOcrValidator
 import com.example.scanner.MathPilotAccessibilityService
 import com.example.scanner.OcrBoxedText
 import com.example.scanner.OcrExtractionOutput
@@ -509,8 +511,8 @@ class RemainingFixesAndRecordingTest {
             View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.AT_MOST),
             View.MeasureSpec.makeMeasureSpec(2400, View.MeasureSpec.AT_MOST)
         )
-        assertTrue("Compact vertical dock width should be <= 56dp (was ${bar.measuredWidth})", bar.measuredWidth <= (56 * density).toInt() + 2)
-        assertTrue("Compact vertical dock height should be <= 320dp (was ${bar.measuredHeight})", bar.measuredHeight <= (320 * density).toInt() + 2)
+        assertTrue("Compact vertical dock width should be <= 42dp (was ${bar.measuredWidth})", bar.measuredWidth <= (42 * density).toInt() + 2)
+        assertTrue("Compact vertical dock height should be <= 240dp (was ${bar.measuredHeight})", bar.measuredHeight <= (240 * density).toInt() + 2)
 
         // Assert "Area" button is removed and replaced with separate QA and AA buttons
         val barTexts = mutableListOf<String>()
@@ -552,7 +554,18 @@ class RemainingFixesAndRecordingTest {
         assertEquals("Q-P", controller.qaButtonView!!.text.toString())
         assertEquals("A-T", controller.aaButtonView!!.text.toString())
         assertEquals(View.VISIBLE, pill.visibility)
-        assertTrue("Compact side drawer should be <= 220dp wide", pill.measuredWidth <= (220 * density).toInt() + 4)
+        assertTrue("Compact side drawer should be <= 168dp wide (was ${pill.measuredWidth})", pill.measuredWidth <= (168 * density).toInt() + 4)
+        val drawerTexts = mutableListOf<String>()
+        collectTexts(pill)
+        val drawerJoined = drawerTexts.also {
+            fun walk(v: View) {
+                if (v is TextView) it.add(v.text.toString())
+                if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i))
+            }
+            walk(pill)
+        }.joinToString("\n")
+        assertFalse("Drawer must omit redundant Interpreted expression label", drawerJoined.contains("Interpreted expression:"))
+        assertFalse("Drawer must omit redundant Result label", drawerJoined.contains("Result:"))
 
         controller.hide()
     }
@@ -713,6 +726,69 @@ class RemainingFixesAndRecordingTest {
         } finally {
             bmp.recycle()
             SelectionZoneManager.resetForTest()
+        }
+    }
+
+    @Test
+    fun `explicit division 32 divided by 8 with clipped MATH label verifies obelus and avoids spurious confirmation block`() {
+        // 1. Clipped decorative badge like "MATH" must not drag OCR confidence below CONFIRMATION_THRESHOLD
+        val report = MathOcrValidator.evaluate(
+            rawLines = listOf("MATH", "What is 32 ÷ 8?"),
+            mergedOrSyntheticLines = emptyList(),
+            lineConfidences = mapOf(
+                "MATH" to 0.36f,
+                "What is 32 ÷ 8?" to 0.88f
+            ),
+            operatorAmbiguityWarnings = emptyList()
+        )
+        assertFalse("Clipped decorative badge must not trigger confirmation block", report.needsUserConfirmation)
+        assertFalse(report.isLowConfidence)
+        assertTrue(report.averageConfidence >= 0.85f)
+
+        // 2. Crisp obelus ('÷') in bitmap verifies obelus geometry even if ML Kit already recognized '÷'
+        val w = 120
+        val h = 60
+        val pixels = IntArray(w * h) { Color.WHITE }
+        fun fillRectPx(x0: Int, y0: Int, x1: Int, y1: Int) {
+            for (y in y0.coerceIn(0, h - 1)..y1.coerceIn(0, h - 1)) {
+                val off = y * w
+                for (x in x0.coerceIn(0, w - 1)..x1.coerceIn(0, w - 1)) {
+                    pixels[off + x] = Color.BLACK
+                }
+            }
+        }
+        fun fillDotPx(cx: Int, cy: Int, r: Int) {
+            for (y in (cy - r).coerceIn(0, h - 1)..(cy + r).coerceIn(0, h - 1)) {
+                val off = y * w
+                for (x in (cx - r).coerceIn(0, w - 1)..(cx + r).coerceIn(0, w - 1)) {
+                    val dx = x - cx
+                    val dy = y - cy
+                    if (dx * dx + dy * dy <= r * r) pixels[off + x] = Color.BLACK
+                }
+            }
+        }
+        fillRectPx(42, 28, 78, 31)
+        fillDotPx(60, 17, 4)
+        fillDotPx(60, 42, 4)
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        bmp.setPixels(pixels, 0, w, 0, 0, w, h)
+        try {
+            val result = DivisionSymbolAnalyzer.disambiguateLine(
+                lineText = "What is 32 ÷ 8?",
+                lineBoxInPass = Rect(0, 0, w, h),
+                elementPairsInPass = listOf(
+                    "32" to Rect(4, 10, 28, 50),
+                    "÷" to Rect(36, 8, 84, 52),
+                    "8?" to Rect(90, 10, 116, 50)
+                ),
+                passBitmap = bmp
+            )
+            assertEquals("What is 32 ÷ 8?", result.disambiguatedText)
+            assertFalse(result.hasAmbiguousOperator)
+            assertNotNull("Expected geometric obelus confirmation confidence", result.verifiedObelusConfidence)
+            assertTrue(result.verifiedObelusConfidence!! >= 0.80f)
+        } finally {
+            bmp.recycle()
         }
     }
 }

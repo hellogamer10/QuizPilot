@@ -507,13 +507,29 @@ internal class FrameOcrProcessor {
                 }
 
                 rawLines.add(text to lineBox)
-                if (line.confidence > 0f) {
-                    val effectiveConf = if (disambiguated.hasAmbiguousOperator) {
-                        min(line.confidence, MathOcrValidator.CONFIRMATION_THRESHOLD - 0.05f)
+                val elementAvgConf = line.elements
+                    .map { it.confidence }
+                    .filter { it > 0f }
+                    .takeIf { it.isNotEmpty() }
+                    ?.average()
+                    ?.toFloat()
+                    ?: 0f
+                val baseLineConf = if (line.confidence > 0f) line.confidence else elementAvgConf
+                val verifiedObelus = disambiguated.verifiedObelusConfidence
+                if (disambiguated.hasAmbiguousOperator) {
+                    val capped = if (baseLineConf > 0f) {
+                        min(baseLineConf, MathOcrValidator.CONFIRMATION_THRESHOLD - 0.05f)
                     } else {
-                        line.confidence
+                        MathOcrValidator.CONFIRMATION_THRESHOLD - 0.05f
                     }
-                    confidences[text] = max(confidences[text] ?: 0f, effectiveConf)
+                    confidences[text] = max(confidences[text] ?: 0f, capped)
+                } else if (baseLineConf > 0f || verifiedObelus != null) {
+                    val boosted = if (verifiedObelus != null) {
+                        max(baseLineConf, min(0.92f, verifiedObelus))
+                    } else {
+                        baseLineConf
+                    }
+                    confidences[text] = max(confidences[text] ?: 0f, boosted)
                 }
                 answerTokens.add(
                     OcrBoxedText(

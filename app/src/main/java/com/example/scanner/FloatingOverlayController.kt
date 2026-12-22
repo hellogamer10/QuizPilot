@@ -363,11 +363,11 @@ internal class FloatingOverlayController(
         }
 
         val initialX = if (savedPrefs.lastX != Int.MIN_VALUE) {
-            savedPrefs.lastX.coerceIn(0, (screenW - dp(48)).coerceAtLeast(0))
-        } else dp(8)
+            savedPrefs.lastX.coerceIn(0, (screenW - dp(38)).coerceAtLeast(0))
+        } else dp(6)
         val initialY = if (savedPrefs.lastY != Int.MIN_VALUE) {
-            savedPrefs.lastY.coerceIn(0, (screenH - dp(100)).coerceAtLeast(0))
-        } else dp(84)
+            savedPrefs.lastY.coerceIn(0, (screenH - dp(80)).coerceAtLeast(0))
+        } else dp(76)
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -405,12 +405,12 @@ internal class FloatingOverlayController(
             tag = CTRL_COLLAPSE
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            minimumWidth = dp(42)
-            minimumHeight = dp(36)
-            setPadding(dp(7), dp(4), dp(7), dp(4))
+            minimumWidth = dp(36)
+            minimumHeight = dp(28)
+            setPadding(dp(5), dp(3), dp(5), dp(3))
             isClickable = true
             isFocusable = true
-            background = createPillRippleDrawable(dp(18).toFloat(), Color.parseColor("#E60F172A")).also {
+            background = createPillRippleDrawable(dp(14).toFloat(), Color.parseColor("#E60F172A")).also {
                 (it.findDrawableByLayerId(android.R.id.background) as? GradientDrawable)
                     ?.setStroke(dp(1), Color.parseColor("#804F8BFF"))
             }
@@ -422,7 +422,7 @@ internal class FloatingOverlayController(
             }
         }
         val cDot = View(context).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(6), dp(6)).apply { marginEnd = dp(4) }
+            layoutParams = LinearLayout.LayoutParams(dp(5), dp(5)).apply { marginEnd = dp(3) }
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#4F8BFF"))
@@ -433,23 +433,23 @@ internal class FloatingOverlayController(
         bubble.addView(TextView(context).apply {
             text = "QP"
             setTextColor(Color.parseColor("#EEF2FF"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             typeface = Typeface.DEFAULT_BOLD
         })
         collapsedBubble = bubble
         container.addView(bubble)
 
         // ---- Ultra-compact VERTICAL floating control dock ----
-        val barWidthPx = dp(42)
+        val barWidthPx = dp(34)
         val bar = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            minimumWidth = dp(46)
-            setPadding(dp(2), dp(4), dp(2), dp(4))
+            minimumWidth = dp(36)
+            setPadding(dp(1), dp(3), dp(1), dp(3))
             visibility = if (isCollapsed) View.GONE else View.VISIBLE
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(18).toFloat()
+                cornerRadius = dp(14).toFloat()
                 setColor(Color.parseColor("#E80F172A"))
                 setStroke(dp(1), Color.parseColor("#554F8BFF"))
             }
@@ -462,7 +462,7 @@ internal class FloatingOverlayController(
             tag = "overlay_drag_handle"
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(1), dp(2), dp(1), dp(2))
+            setPadding(dp(1), dp(1), dp(1), dp(1))
             contentDescription = "Drag QuizPilot overlay"
             layoutParams = LinearLayout.LayoutParams(
                 barWidthPx,
@@ -481,14 +481,14 @@ internal class FloatingOverlayController(
             setImageResource(R.drawable.img_mathpilot_icon_1797164440217)
             contentDescription = context.getString(R.string.app_name)
             scaleType = ImageView.ScaleType.CENTER_CROP
-            layoutParams = LinearLayout.LayoutParams(dp(12), dp(12)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(10), dp(10)).apply {
                 marginEnd = dp(2)
             }
         }
         iconDotRow.addView(iconView)
 
         val dot = View(context).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(5), dp(5))
+            layoutParams = LinearLayout.LayoutParams(dp(4), dp(4))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#4F8BFF"))
@@ -501,15 +501,15 @@ internal class FloatingOverlayController(
         val statusTxt = TextView(context).apply {
             text = context.getString(R.string.status_ready)
             setTextColor(Color.parseColor("#EEF2FF"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 7f)
             gravity = Gravity.CENTER
             maxLines = 1
             // Fixed width prevents bar resizing/button hitbox drift whenever status text changes
-            minWidth = dp(40)
-            maxWidth = dp(40)
+            minWidth = dp(32)
+            maxWidth = dp(32)
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(
-                dp(40),
+                dp(32),
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
                 topMargin = dp(1)
@@ -523,22 +523,22 @@ internal class FloatingOverlayController(
         // Compact Online / Offline Toggle Chip
         val modeBtn = createDiagnosticTextView(
             controlId = CTRL_MODE_TOGGLE,
-            cornerRadiusPx = dp(10).toFloat(),
+            cornerRadiusPx = dp(7).toFloat(),
             fillColor = Color.parseColor("#34D399")
         ).apply {
             tag = CTRL_MODE_TOGGLE
             text = "Online"
             contentDescription = context.getString(R.string.overlay_mode_toggle_desc)
             setTextColor(Color.parseColor("#0F172A"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 7.5f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            minimumWidth = dp(40)
-            minimumHeight = dp(30)
-            setPadding(dp(2), dp(2), dp(2), dp(2))
+            minimumWidth = dp(32)
+            minimumHeight = dp(20)
+            setPadding(dp(1), dp(1), dp(1), dp(1))
             layoutParams = LinearLayout.LayoutParams(
                 barWidthPx,
-                dp(30)
+                dp(20)
             ).apply { topMargin = dp(2) }
             isClickable = true
             isFocusable = true
@@ -554,22 +554,22 @@ internal class FloatingOverlayController(
         // Compact QA (Question Area) button (Green=Permanent, Red=Temporary; double-press clears QA)
         val qaBtn = createDiagnosticTextView(
             controlId = CTRL_QA_AREA,
-            cornerRadiusPx = dp(10).toFloat(),
+            cornerRadiusPx = dp(7).toFloat(),
             fillColor = Color.parseColor("#334155")
         ).apply {
             tag = CTRL_QA_AREA
             text = "QA"
             contentDescription = "Question Area (QA). Tap to draw, double-press to clear."
             setTextColor(Color.parseColor("#EEF2FF"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 7.5f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            minimumWidth = dp(40)
-            minimumHeight = dp(30)
-            setPadding(dp(2), dp(2), dp(2), dp(2))
+            minimumWidth = dp(32)
+            minimumHeight = dp(20)
+            setPadding(dp(1), dp(1), dp(1), dp(1))
             layoutParams = LinearLayout.LayoutParams(
                 barWidthPx,
-                dp(30)
+                dp(20)
             ).apply { topMargin = dp(2) }
             isClickable = true
             isFocusable = true
@@ -585,22 +585,22 @@ internal class FloatingOverlayController(
         // Compact AA (Answer Area) button (Green=Permanent, Red=Temporary; double-press clears AA)
         val aaBtn = createDiagnosticTextView(
             controlId = CTRL_AA_AREA,
-            cornerRadiusPx = dp(10).toFloat(),
+            cornerRadiusPx = dp(7).toFloat(),
             fillColor = Color.parseColor("#334155")
         ).apply {
             tag = CTRL_AA_AREA
             text = "AA"
             contentDescription = "Answer Area (AA). Tap to draw, double-press to clear."
             setTextColor(Color.parseColor("#EEF2FF"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 7.5f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            minimumWidth = dp(40)
-            minimumHeight = dp(30)
-            setPadding(dp(2), dp(2), dp(2), dp(2))
+            minimumWidth = dp(32)
+            minimumHeight = dp(20)
+            setPadding(dp(1), dp(1), dp(1), dp(1))
             layoutParams = LinearLayout.LayoutParams(
                 barWidthPx,
-                dp(30)
+                dp(20)
             ).apply { topMargin = dp(2) }
             isClickable = true
             isFocusable = true
@@ -620,8 +620,8 @@ internal class FloatingOverlayController(
             contentDesc = context.getString(R.string.scanner_scan_now),
             tintColor = Color.parseColor("#4F8BFF"),
             widthPx = barWidthPx,
-            heightPx = dp(32),
-            padVerticalPx = dp(7)
+            heightPx = dp(23),
+            padVerticalPx = dp(4)
         ) { view ->
             executeControlClick(CTRL_SCAN_NOW, view) {
                 onScanNow()
@@ -637,8 +637,8 @@ internal class FloatingOverlayController(
             contentDesc = context.getString(R.string.scanner_pause),
             tintColor = Color.parseColor("#EEF2FF"),
             widthPx = barWidthPx,
-            heightPx = dp(32),
-            padVerticalPx = dp(7)
+            heightPx = dp(23),
+            padVerticalPx = dp(4)
         ) { view ->
             executeControlClick(CTRL_PAUSE_RESUME, view) {
                 onTogglePause()
@@ -654,8 +654,8 @@ internal class FloatingOverlayController(
             contentDesc = "Collapse overlay",
             tintColor = Color.parseColor("#CBD5E1"),
             widthPx = barWidthPx,
-            heightPx = dp(28),
-            padVerticalPx = dp(7)
+            heightPx = dp(19),
+            padVerticalPx = dp(4)
         ) { view ->
             executeControlClick(CTRL_COLLAPSE, view) {
                 setCollapsed(true)
@@ -671,8 +671,8 @@ internal class FloatingOverlayController(
             contentDesc = "Open QuizPilot",
             tintColor = Color.parseColor("#8B7BFF"),
             widthPx = barWidthPx,
-            heightPx = dp(30),
-            padVerticalPx = dp(7)
+            heightPx = dp(22),
+            padVerticalPx = dp(4)
         ) { view ->
             executeControlClick(CTRL_OPEN_APP, view) {
                 openMainApp(openResult = false)
@@ -688,8 +688,8 @@ internal class FloatingOverlayController(
             contentDesc = "Close overlay",
             tintColor = Color.parseColor("#94A3B8"),
             widthPx = barWidthPx,
-            heightPx = dp(30),
-            padVerticalPx = dp(7)
+            heightPx = dp(22),
+            padVerticalPx = dp(4)
         ) { view ->
             executeControlClick(CTRL_CLOSE, view) {
                 onCloseOverlay()
@@ -704,17 +704,17 @@ internal class FloatingOverlayController(
         val pill = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            setPadding(dp(7), dp(5), dp(6), dp(5))
-            elevation = dp(5).toFloat()
+            setPadding(dp(5), dp(4), dp(4), dp(4))
+            elevation = dp(4).toFloat()
             layoutParams = LinearLayout.LayoutParams(
                 sideDrawerWidth,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginStart = dp(4)
+                marginStart = dp(3)
             }
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(12).toFloat()
+                cornerRadius = dp(10).toFloat()
                 setColor(Color.parseColor("#F5141B2D"))
                 setStroke(dp(1), Color.parseColor("#6634D399"))
             }
@@ -726,9 +726,9 @@ internal class FloatingOverlayController(
             orientation = LinearLayout.VERTICAL
             isClickable = true
             isFocusable = true
-            minimumHeight = dp(36)
-            setPadding(dp(2), dp(1), dp(2), dp(2))
-            background = createPillRippleDrawable(dp(8).toFloat(), Color.TRANSPARENT)
+            minimumHeight = dp(28)
+            setPadding(dp(2), dp(1), dp(2), dp(1))
+            background = createPillRippleDrawable(dp(6).toFloat(), Color.TRANSPARENT)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -742,9 +742,10 @@ internal class FloatingOverlayController(
 
         val badgeTxt = TextView(context).apply {
             setTextColor(Color.parseColor("#CBD5E1"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 7.5f)
             typeface = Typeface.DEFAULT_BOLD
-            maxLines = 2
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             maxWidth = maxPopupTextWidth
             visibility = View.GONE
         }
@@ -753,8 +754,9 @@ internal class FloatingOverlayController(
 
         val exprTxt = TextView(context).apply {
             setTextColor(Color.parseColor("#94A3B8"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-            maxLines = Int.MAX_VALUE
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
             maxWidth = maxPopupTextWidth
         }
         pillExprText = exprTxt
@@ -762,7 +764,7 @@ internal class FloatingOverlayController(
 
         val ansTxt = TextView(context).apply {
             setTextColor(Color.parseColor("#34D399"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.DEFAULT_BOLD
             maxLines = Int.MAX_VALUE
             maxWidth = maxPopupTextWidth
@@ -801,7 +803,7 @@ internal class FloatingOverlayController(
 
         val warnTxt = TextView(context).apply {
             setTextColor(Color.parseColor("#FBBF24"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
             maxLines = Int.MAX_VALUE
             visibility = View.GONE
             setPadding(0, dp(1), 0, 0)
@@ -811,7 +813,7 @@ internal class FloatingOverlayController(
 
         val expTxt = TextView(context).apply {
             setTextColor(Color.parseColor("#CBD5E1"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
             maxLines = Int.MAX_VALUE
             visibility = View.GONE
             setPadding(0, dp(1), 0, dp(1))
@@ -916,9 +918,9 @@ internal class FloatingOverlayController(
     }
 
     private fun computeSideDrawerWidthPx(screenW: Int, density: Float): Int {
-        val reservedForBar = (58f * density).roundToInt()
-        val maxAvailable = (screenW - reservedForBar).coerceAtLeast((150f * density).roundToInt())
-        return minOf((208f * density).roundToInt(), maxAvailable)
+        val reservedForBar = (46f * density).roundToInt()
+        val maxAvailable = (screenW - reservedForBar).coerceAtLeast((124f * density).roundToInt())
+        return minOf((156f * density).roundToInt(), maxAvailable)
     }
 
     private fun getActiveBarWidthPx(root: View): Int {
@@ -957,9 +959,9 @@ internal class FloatingOverlayController(
         val (screenW, screenH) = getScreenBounds()
         val barW = barContainer?.width?.takeIf { it > 0 }
             ?: barContainer?.measuredWidth?.takeIf { it > 0 }
-            ?: (46f * density).roundToInt()
+            ?: (36f * density).roundToInt()
         val drawerW = computeSideDrawerWidthPx(screenW, density)
-        val gap = (4f * density).roundToInt()
+        val gap = (3f * density).roundToInt()
 
         val rightSpace = screenW - (barLp.x + barW + gap)
         val leftSpace = barLp.x - gap
@@ -990,7 +992,7 @@ internal class FloatingOverlayController(
             val drawerH = dHost.height.takeIf { it > 0 }
                 ?: dHost.measuredHeight.takeIf { it > 0 }
                 ?: pill.measuredHeight.takeIf { it > 0 }
-                ?: (190f * density).roundToInt()
+                ?: (140f * density).roundToInt()
 
             val targetX = if (openOnRight) {
                 (barLp.x + barW + gap).coerceIn(0, (screenW - drawerW).coerceAtLeast(0))
@@ -1031,22 +1033,22 @@ internal class FloatingOverlayController(
         fun dp(v: Int): Int = (v * density).toInt()
         return createDiagnosticTextView(
             controlId = controlId,
-            cornerRadiusPx = dp(8).toFloat(),
+            cornerRadiusPx = dp(6).toFloat(),
             fillColor = Color.parseColor("#26FFFFFF")
         ).apply {
             tag = controlId
             text = label
             setTextColor(Color.parseColor(textColorHex))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            minimumWidth = dp(36)
-            minimumHeight = dp(34)
-            setPadding(dp(6), dp(4), dp(6), dp(4))
+            minimumWidth = dp(30)
+            minimumHeight = dp(26)
+            setPadding(dp(5), dp(3), dp(5), dp(3))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(34)
-            ).apply { marginEnd = dp(3) }
+                dp(26)
+            ).apply { marginEnd = dp(2) }
             isClickable = true
             isFocusable = true
             setOnClickListener { v ->
@@ -1059,7 +1061,7 @@ internal class FloatingOverlayController(
         val scroll = pillScrollView ?: return
         val density = context.resources.displayMetrics.density
         val (_, screenH) = getScreenBounds()
-        val maxH = (screenH * 0.22f).roundToInt().coerceIn((84 * density).toInt(), (165 * density).toInt())
+        val maxH = (screenH * 0.12f).roundToInt().coerceIn((44 * density).toInt(), (84 * density).toInt())
         scroll.post {
             val child = scroll.getChildAt(0)
             if (child != null) {
@@ -1832,16 +1834,19 @@ internal class FloatingOverlayController(
             snapshot.answerSelectionMode != SelectionMode.NONE
         val qModeBadge = if (hasDualBadge) snapshot.questionSelectionMode else snapshot.activeSelectionMode
         if (qModeBadge != SelectionMode.NONE) {
-            badgeParts += if (qModeBadge == SelectionMode.PERMANENT) "QA:PERM" else "QA:TEMP"
+            badgeParts += if (qModeBadge == SelectionMode.PERMANENT) "Q:P" else "Q:T"
         }
         if (snapshot.answerSelectionMode != SelectionMode.NONE) {
-            badgeParts += if (snapshot.answerSelectionMode == SelectionMode.PERMANENT) "AA:PERM" else "AA:TEMP"
+            badgeParts += if (snapshot.answerSelectionMode == SelectionMode.PERMANENT) "A:P" else "A:T"
         }
         snapshot.lastOcrConfidence?.let { conf ->
-            badgeParts += "OCR ${(conf * 100f).roundToInt()}%"
+            badgeParts += "${(conf * 100f).roundToInt()}%"
         }
-        badgeParts += "AUTO ${snapshot.autoSelectStatus.label.uppercase()}"
-        if (result.fromCache) badgeParts += "CACHED"
+        badgeParts += when (snapshot.autoSelectStatus) {
+            AutoSelectStatus.VERIFIED -> "Auto:OK"
+            AutoSelectStatus.AWAITING_VERIFICATION -> "Wait"
+            else -> snapshot.autoSelectStatus.label
+        }
         pillBadgeText?.text = badgeParts.joinToString(" • ")
         pillBadgeText?.visibility = if (badgeParts.isNotEmpty()) View.VISIBLE else View.GONE
 
@@ -1851,6 +1856,19 @@ internal class FloatingOverlayController(
         pillExprText?.text = "$subjTag${result.interpretedExpression}"
         pillAnswerText?.text = "= ${result.answer}"
         pillAnswerText?.setTextColor(Color.parseColor("#34D399"))
+
+        val compactDrawerExp = buildString {
+            if (!result.explanation.isNullOrBlank()) append(result.explanation)
+            val conciseSteps = result.steps.filterNot {
+                it.startsWith("Interpreted expression:", ignoreCase = true) ||
+                    it.startsWith("Interpreted equation:", ignoreCase = true) ||
+                    it.startsWith("Result:", ignoreCase = true)
+            }
+            if (conciseSteps.isNotEmpty()) {
+                if (isNotEmpty()) append("\n")
+                append(conciseSteps.joinToString("\n"))
+            }
+        }.trim()
 
         val autoDiagWarning = snapshot.autoSelectDiagnostic.failureReason
             ?.takeIf {
@@ -1870,13 +1888,13 @@ internal class FloatingOverlayController(
             pillWarningText?.visibility = View.GONE
         }
 
-        if (expBody.isNotBlank()) {
-            pillExplanationText?.text = expBody
+        if (compactDrawerExp.isNotBlank()) {
+            pillExplanationText?.text = compactDrawerExp
             pillExplanationText?.visibility = View.VISIBLE
-            pillCopyExpButton?.visibility = View.VISIBLE
+            pillCopyExpButton?.visibility = if (expBody.isNotBlank()) View.VISIBLE else View.GONE
         } else {
             pillExplanationText?.visibility = View.GONE
-            pillCopyExpButton?.visibility = View.GONE
+            pillCopyExpButton?.visibility = if (expBody.isNotBlank()) View.VISIBLE else View.GONE
         }
         pillCopyButton?.visibility = View.VISIBLE
         pillRetryButton?.visibility = if (snapshot.needsQuestionConfirmation ||

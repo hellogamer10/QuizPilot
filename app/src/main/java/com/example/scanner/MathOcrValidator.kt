@@ -37,7 +37,19 @@ object MathOcrValidator {
         lineConfidences: Map<String, Float>,
         operatorAmbiguityWarnings: List<String> = emptyList()
     ): ValidationReport {
-        val confValues = lineConfidences.values.filter { it in 0f..1f }
+        val questionRelevantValues = rawLines.mapNotNull { line ->
+            val trimmed = line.trim()
+            val conf = lineConfidences[line] ?: lineConfidences[trimmed]
+            val isShortDecorativeLabel = trimmed.length <= 10 &&
+                trimmed.none { it.isDigit() } &&
+                !EXPLICIT_BINARY_OP_REGEX.containsMatchIn(trimmed)
+            if (conf != null && conf in 0f..1f && !isShortDecorativeLabel) conf else null
+        }
+        val confValues = if (questionRelevantValues.isNotEmpty()) {
+            questionRelevantValues
+        } else {
+            lineConfidences.values.filter { it in 0f..1f }
+        }
         val avgConf = if (confValues.isNotEmpty()) confValues.average().toFloat() else 0.72f
         val flagged = mutableListOf<String>()
         var warning: String? = operatorAmbiguityWarnings.firstOrNull()

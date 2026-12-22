@@ -45,7 +45,8 @@ object DivisionSymbolAnalyzer {
         val disambiguatedText: String,
         val replacedWithDivision: Boolean,
         val hasAmbiguousOperator: Boolean,
-        val warningMessage: String? = null
+        val warningMessage: String? = null,
+        val verifiedObelusConfidence: Float? = null
     )
 
     private val PLUS_OR_CONFUSABLE_OP_REGEX = Regex("""(\d+(?:\.\d+)?|\))\s*([+÷:])\s*(\(?\s*\d+(?:\.\d+)?)""")
@@ -326,17 +327,13 @@ object DivisionSymbolAnalyzer {
         var replaced = false
         var ambiguous = false
         var warning: String? = null
+        var verifiedObelusConf: Float? = null
 
         for (m in matches) {
             val leftNum = m.groupValues[1]
             val opGroup = m.groups[2] ?: continue
             val opChar = opGroup.value
             val rightNum = m.groupValues[3].trim()
-
-            // Requirement 2: Never automatically interpret "÷" as "+".
-            if (opChar == "÷") {
-                continue
-            }
 
             val patchRect = locateOperatorPatch(
                 opRange = opGroup.range,
@@ -346,7 +343,22 @@ object DivisionSymbolAnalyzer {
                 rightOperand = rightNum,
                 lineBoxInPass = lineBoxInPass,
                 elementPairsInPass = elementPairsInPass
-            ) ?: continue
+            )
+
+            // Requirement 2: Never automatically interpret "÷" as "+".
+            // When ML Kit already recognized "÷", still confirm its ink geometry so low Latin-script
+            // character scores on non-ASCII '÷' (e.g. 64%) do not falsely block Auto-Select.
+            if (opChar == "÷") {
+                if (patchRect != null) {
+                    val obelusCheck = analyzeOperatorPatch(passBitmap, patchRect)
+                    if (obelusCheck.verdict == OperatorVerdict.OBELUS_DIVISION) {
+                        verifiedObelusConf = max(verifiedObelusConf ?: 0f, obelusCheck.confidence)
+                    }
+                }
+                continue
+            }
+
+            if (patchRect == null) continue
 
             val analysis = analyzeOperatorPatch(passBitmap, patchRect)
             when (analysis.verdict) {
@@ -355,6 +367,7 @@ object DivisionSymbolAnalyzer {
                     sb.replace(idx, idx + opChar.length, "÷")
                     offsetShift += (1 - opChar.length)
                     replaced = true
+                    verifiedObelusConf = max(verifiedObelusConf ?: 0f, analysis.confidence)
                 }
                 OperatorVerdict.PLUS -> {
                     // Confirmed plus; keep '+' unless input was ':' (which might indicate blurry dots -> keep warning)
@@ -384,7 +397,8 @@ object DivisionSymbolAnalyzer {
             disambiguatedText = sb.toString(),
             replacedWithDivision = replaced,
             hasAmbiguousOperator = ambiguous,
-            warningMessage = warning
+            warningMessage = warning,
+            verifiedObelusConfidence = verifiedObelusConf
         )
     }
 
