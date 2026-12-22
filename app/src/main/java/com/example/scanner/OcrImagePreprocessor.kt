@@ -93,6 +93,73 @@ object OcrImagePreprocessor {
     }
 
     /**
+     * Crops a dedicated Pass-2 sub-region focused on the multiple-choice answer options (`A`, `B`, `C`, `D`,
+     * or `1..4`) after Pass 1 has located the primary question stem bounding box.
+     * - Respects active [SelectionZone] boundaries strictly when set.
+     * - Usually crops below [questionBoxInSource] (with a slight padding overlap in case the top option edge sits near
+     *   the stem bottom); falls back to the remaining/lower band for side-by-side layouts or when no stem box exists.
+     */
+    fun cropAnswersRegion(
+        source: Bitmap,
+        zone: SelectionZone?,
+        questionBoxInSource: Rect?
+    ): CropResult {
+        val baseRect = if (zone != null && zone.isValid()) {
+            zone.toBitmapRect(source.width, source.height)
+        } else {
+            Rect(0, 0, source.width, source.height)
+        }
+        val baseW = baseRect.width().coerceAtLeast(1)
+        val baseH = baseRect.height().coerceAtLeast(1)
+
+        var cropLeft = baseRect.left
+        var cropTop = baseRect.top
+        var cropRight = baseRect.right
+        var cropBottom = baseRect.bottom
+
+        if (questionBoxInSource != null) {
+            val stemH = questionBoxInSource.height().coerceAtLeast(16)
+            val overlapPad = max(4, stemH / 6)
+            val belowTop = (questionBoxInSource.bottom - overlapPad).coerceIn(baseRect.top, baseRect.bottom)
+            val remainingBottomHeight = baseRect.bottom - belowTop
+            val isSideBySideLeftStem = remainingBottomHeight < (baseH * 0.16f).roundToInt() &&
+                questionBoxInSource.right < baseRect.right - (baseW * 0.28f).roundToInt()
+
+            if (isSideBySideLeftStem) {
+                // Options sit beside the stem on the right half
+                cropLeft = (questionBoxInSource.right - overlapPad).coerceIn(baseRect.left, baseRect.right - 1)
+            } else if (remainingBottomHeight >= max(28, (baseH * 0.14f).roundToInt())) {
+                // Standard vertical stacked quiz: answers sit below the question stem
+                cropTop = belowTop
+            } else {
+                // Stem box sits near the bottom (e.g. options rendered above or around it): scan whole area cleanly
+                cropTop = baseRect.top
+            }
+        } else if (baseH >= 96) {
+            // No explicit stem box detected: focus Pass 2 on the lower 72% where options normally live
+            cropTop = (baseRect.top + (baseH * 0.28f).roundToInt()).coerceIn(baseRect.top, baseRect.bottom - 1)
+        }
+
+        val safeW = (cropRight - cropLeft).coerceIn(1, source.width - cropLeft.coerceAtLeast(0))
+        val safeH = (cropBottom - cropTop).coerceIn(1, source.height - cropTop.coerceAtLeast(0))
+        if (safeW <= 0 || safeH <= 0) {
+            return cropToSelection(source, zone)
+        }
+        val cropped = Bitmap.createBitmap(source, cropLeft.coerceAtLeast(0), cropTop.coerceAtLeast(0), safeW, safeH)
+        return CropResult(
+            bitmap = cropped,
+            cropRectInSource = Rect(
+                cropLeft.coerceAtLeast(0),
+                cropTop.coerceAtLeast(0),
+                cropLeft.coerceAtLeast(0) + safeW,
+                cropTop.coerceAtLeast(0) + safeH
+            ),
+            wasCropped = true,
+            owned = true
+        )
+    }
+
+    /**
      * Pass 1: Upscale small text crops cleanly with bilinear filtering (capped at [MAX_OUTPUT_EDGE_PX]).
      */
     fun preparePrimaryPass(crop: CropResult): PreparedPass {
@@ -140,7 +207,44 @@ object OcrImagePreprocessor {
      * Inverts dark-background quizzes automatically so dark UI text reads crisply in ML Kit.
      */
     fun prepareEnhancedRetryPass(crop: CropResult): PreparedPass {
-        val primary = preparePrimaryPass(crop)
+        return prepareEnhancedPassInternal(crop, minScale = 1.0f)
+    }
+
+    /**
+     * Dedicated Pass 2 preparation for answer options (`A`, `B`, `C`, `D` / `1..4` cards):
+     * gently upscales option badges & digits (`>= 1.8x` within [MAX_OUTPUT_EDGE_PX]) and enhances
+     * contrast/edges for both light and dark themes so small answer labels read sharply.
+     */
+    fun prepareAnswersPass(crop: CropResult): PreparedPass {
+        return prepareEnhancedPassInternal(crop, minScale = 1.8f)
+    }
+
+    private fun prepareEnhancedPassInternal(crop: CropResult, minScale: Float): PreparedPass {
+        val primary = if (minScale > 1.05f) {
+            val src = crop.bitmap
+            val w = src.width.coerceAtLeast(1)
+            val h = src.height.coerceAtLeast(1)
+            val maxEdge = max(w, h)
+            val targetScale = min(max(minScale, if (maxEdge < SMALL_REGION_THRESHOLD_PX) 2.2f else 1.8f), MAX_OUTPUT_EDGE_PX.toFloat() / maxEdge.toFloat())
+                .coerceAtLeast(0.5f)
+            if (targetScale in 0.96f..1.04f) {
+                PreparedPass(src, 1f, 1f, crop.cropRectInSource.left, crop.cropRectInSource.top, owned = false)
+            } else {
+                val outW = (w * targetScale).roundToInt().coerceAtLeast(1)
+                val outH = (h * targetScale).roundToInt().coerceAtLeast(1)
+                val scaled = Bitmap.createScaledBitmap(src, outW, outH, true)
+                PreparedPass(
+                    bitmap = scaled,
+                    scaleX = outW.toFloat() / w.toFloat(),
+                    scaleY = outH.toFloat() / h.toFloat(),
+                    offsetX = crop.cropRectInSource.left,
+                    offsetY = crop.cropRectInSource.top,
+                    owned = scaled !== src
+                )
+            }
+        } else {
+            preparePrimaryPass(crop)
+        }
         val base = primary.bitmap
         val w = base.width.coerceAtLeast(1)
         val h = base.height.coerceAtLeast(1)

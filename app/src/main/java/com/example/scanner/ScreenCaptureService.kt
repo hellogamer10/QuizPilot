@@ -859,6 +859,14 @@ class ScreenCaptureService : Service() {
                 warning = ocrOutput.mathValidationWarning,
                 needsConfirmation = ocrOutput.needsUserConfirmation
             )
+            if (ocrOutput.usedDedicatedAnswersPass) {
+                OverlayTouchDiagnostics.record(
+                    "ocr_two_pass",
+                    "PASS2_ANSWERS",
+                    consumed = true,
+                    detail = "lines=${ocrOutput.lines.size},ansTokens=${ocrOutput.pass2AnswerTokensCount}"
+                )
+            }
 
             // If user restricted OCR to a selection rectangle and NOTHING was found inside,
             // strictly show exact message "Answer not here" (NEVER silently fall back to full screen).

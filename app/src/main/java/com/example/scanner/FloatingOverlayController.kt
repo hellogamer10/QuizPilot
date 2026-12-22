@@ -24,6 +24,8 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.ImageView
@@ -102,6 +104,13 @@ internal class FloatingOverlayController(
         private set
     internal var layoutParams: WindowManager.LayoutParams? = null
         private set
+    internal var drawerContainer: FrameLayout? = null
+        private set
+    internal var drawerLayoutParams: WindowManager.LayoutParams? = null
+        private set
+    internal var lastDrawerOpenedRight: Boolean = true
+        private set
+    private var wasPillVisible: Boolean = false
 
     private var dragHandleArea: View? = null
     internal var barContainer: LinearLayout? = null
@@ -189,15 +198,32 @@ internal class FloatingOverlayController(
         if (rootContainer != null) return true
 
         val (container, params) = buildOverlayViewTree()
+        val drawerHost = detachPillIntoDrawerHost(container, params)
+        val drawerLp = buildDrawerWindowParams(params)
         return try {
             windowManager.addView(container, params)
             rootContainer = container
             layoutParams = params
+            if (drawerHost != null) {
+                val drawerAdded = runCatching { windowManager.addView(drawerHost, drawerLp); true }.getOrDefault(false)
+                if (drawerAdded) {
+                    drawerContainer = drawerHost
+                    drawerLayoutParams = drawerLp
+                } else {
+                    reattachPillToContainer(drawerHost, container)
+                }
+            }
             isWindowAttached = true
+            syncDrawerWindow(animateEntry = false)
             publishOverlayBounds()
             OverlayTouchDiagnostics.record("overlay_root", "ATTACHED", consumed = true)
             true
         } catch (e: Exception) {
+            if (drawerHost != null && drawerContainer != null) {
+                runCatching { windowManager.removeView(drawerHost) }
+            }
+            drawerContainer = null
+            drawerLayoutParams = null
             rootContainer = null
             layoutParams = null
             isWindowAttached = false
@@ -211,8 +237,65 @@ internal class FloatingOverlayController(
         }
     }
 
+    private fun buildDrawerWindowParams(barParams: WindowManager.LayoutParams): WindowManager.LayoutParams {
+        return WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            barParams.type,
+            barParams.flags and WindowManager.LayoutParams.FLAG_SECURE.inv(),
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = barParams.x
+            y = barParams.y
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = barParams.layoutInDisplayCutoutMode
+            }
+        }
+    }
+
+    private fun detachPillIntoDrawerHost(
+        container: LinearLayout,
+        barParams: WindowManager.LayoutParams
+    ): FrameLayout? {
+        val pill = pillContainer ?: return null
+        (pill.parent as? ViewGroup)?.removeView(pill)
+        val density = context.resources.displayMetrics.density
+        val (screenW, _) = getScreenBounds()
+        val drawerW = computeSideDrawerWidthPx(screenW, density)
+        pill.layoutParams = FrameLayout.LayoutParams(
+            drawerW,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        )
+        return FrameLayout(context).apply {
+            visibility = if (pill.visibility == View.VISIBLE && !isCollapsed) View.VISIBLE else View.GONE
+            addView(pill)
+            addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
+                if (visibility == View.VISIBLE && (bottom - top) > 0) {
+                    syncDrawerWindow(animateEntry = false)
+                    publishOverlayBounds()
+                }
+            }
+        }
+    }
+
+    private fun reattachPillToContainer(drawerHost: FrameLayout, container: LinearLayout) {
+        val pill = pillContainer ?: return
+        drawerHost.removeView(pill)
+        val density = context.resources.displayMetrics.density
+        val (screenW, _) = getScreenBounds()
+        val drawerW = computeSideDrawerWidthPx(screenW, density)
+        pill.layoutParams = LinearLayout.LayoutParams(
+            drawerW,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            marginStart = (6f * density).roundToInt()
+        }
+        container.addView(pill)
+    }
+
     /**
-     * Ensures the interactive floating bar window sits strictly ABOVE non-interactive
+     * Ensures the interactive floating bar and side-drawer windows sit strictly ABOVE non-interactive
      * overlay layers (such as the locked selection rectangle indicator) in WindowManager Z-order.
      */
     fun bringToFrontInWindowManager() {
@@ -222,6 +305,12 @@ internal class FloatingOverlayController(
         val removed = runCatching { windowManager.removeViewImmediate(root); true }.getOrDefault(false)
         if (removed) {
             isWindowAttached = runCatching { windowManager.addView(root, lp); true }.getOrDefault(false)
+            val dHost = drawerContainer
+            val dLp = drawerLayoutParams
+            if (isWindowAttached && dHost != null && dLp != null) {
+                runCatching { windowManager.removeViewImmediate(dHost) }
+                runCatching { windowManager.addView(dHost, dLp) }
+            }
             publishOverlayBounds()
         }
     }
@@ -235,8 +324,8 @@ internal class FloatingOverlayController(
         val root = rootContainer ?: return
         val lp = layoutParams ?: return
         val (maxW, maxH) = getScreenBounds()
-        val viewW = root.width.coerceAtLeast(1)
-        val viewH = root.height.coerceAtLeast(1)
+        val viewW = getActiveBarWidthPx(root)
+        val viewH = getActiveBarHeightPx(root)
         val nx = x.coerceIn(0, (maxW - viewW).coerceAtLeast(0))
         val ny = y.coerceIn(0, (maxH - viewH).coerceAtLeast(0))
         lp.x = nx
@@ -244,6 +333,7 @@ internal class FloatingOverlayController(
         if (isWindowAttached) {
             runCatching { windowManager.updateViewLayout(root, lp) }
         }
+        syncDrawerWindow(animateEntry = false)
         if (persist) {
             OverlayPositionStore.savePosition(nx, ny)
         }
@@ -259,7 +349,8 @@ internal class FloatingOverlayController(
         val density = context.resources.displayMetrics.density
         fun dp(v: Int): Int = (v * density).toInt()
         val (screenW, screenH) = getScreenBounds()
-        val maxPopupWidth = (screenW - dp(24)).coerceAtLeast(dp(220))
+        val sideDrawerWidth = computeSideDrawerWidthPx(screenW, density)
+        val maxPopupTextWidth = (sideDrawerWidth - dp(22)).coerceAtLeast(dp(140))
 
         val overlayWindowType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -269,10 +360,10 @@ internal class FloatingOverlayController(
         }
 
         val initialX = if (savedPrefs.lastX != Int.MIN_VALUE) {
-            savedPrefs.lastX.coerceIn(0, (screenW - dp(80)).coerceAtLeast(0))
-        } else dp(12)
+            savedPrefs.lastX.coerceIn(0, (screenW - dp(60)).coerceAtLeast(0))
+        } else dp(10)
         val initialY = if (savedPrefs.lastY != Int.MIN_VALUE) {
-            savedPrefs.lastY.coerceIn(0, (screenH - dp(64)).coerceAtLeast(0))
+            savedPrefs.lastY.coerceIn(0, (screenH - dp(120)).coerceAtLeast(0))
         } else dp(84)
 
         val params = WindowManager.LayoutParams(
@@ -295,9 +386,12 @@ internal class FloatingOverlayController(
             }
         }
 
+        // HORIZONTAL root ensures that when pillContainer opens as a side drawer in single-container
+        // layout mode, it opens strictly beside barContainer without pushing barContainer vertically or horizontally.
+        // In real WindowManager mode, show() detaches pillContainer into an independent drawer window.
         val container = DraggableOverlayContainer(context, params).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.START
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP or Gravity.START
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
                 publishOverlayBounds()
             }
@@ -342,12 +436,13 @@ internal class FloatingOverlayController(
         collapsedBubble = bubble
         container.addView(bubble)
 
-        // ---- Main compact horizontal control bar ----
+        // ---- Main compact VERTICAL floating control dock ----
+        val barWidthPx = dp(56)
         val bar = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(48)
-            setPadding(dp(3), 0, dp(2), 0)
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            minimumWidth = dp(58)
+            setPadding(dp(3), dp(5), dp(3), dp(5))
             visibility = if (isCollapsed) View.GONE else View.VISIBLE
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
@@ -359,16 +454,24 @@ internal class FloatingOverlayController(
         }
         barContainer = bar
 
-        // Compact Left Drag Handle Cluster (App Icon + Status Dot + compact fixed-width label)
+        // Compact Top Drag Handle Cluster (App Icon + Status Dot above fixed-width status label)
         val handleCluster = LinearLayout(context).apply {
             tag = "overlay_drag_handle"
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), dp(4), dp(2), dp(4))
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(2), dp(3), dp(2), dp(4))
             contentDescription = "Drag QuizPilot overlay"
             layoutParams = LinearLayout.LayoutParams(
+                barWidthPx,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val iconDotRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(48)
+                LinearLayout.LayoutParams.WRAP_CONTENT
             )
         }
         val iconView = ImageView(context).apply {
@@ -376,38 +479,37 @@ internal class FloatingOverlayController(
             contentDescription = context.getString(R.string.app_name)
             scaleType = ImageView.ScaleType.CENTER_CROP
             layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply {
-                marginEnd = dp(2)
+                marginEnd = dp(3)
             }
         }
-        handleCluster.addView(iconView)
+        iconDotRow.addView(iconView)
 
         val dot = View(context).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(5), dp(5)).apply {
-                marginEnd = dp(2)
-            }
+            layoutParams = LinearLayout.LayoutParams(dp(6), dp(6))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#4F8BFF"))
             }
         }
         statusDot = dot
-        handleCluster.addView(dot)
+        iconDotRow.addView(dot)
+        handleCluster.addView(iconDotRow)
 
         val statusTxt = TextView(context).apply {
             text = context.getString(R.string.status_ready)
             setTextColor(Color.parseColor("#EEF2FF"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
+            gravity = Gravity.CENTER
             maxLines = 1
-            // Fixed width prevents bar resizing/button hitbox drift whenever status text changes,
-            // while keeping the entire bar <= 305dp so no right-edge button clips on 320dp screens.
-            minWidth = dp(34)
-            maxWidth = dp(34)
+            // Fixed width prevents bar resizing/button hitbox drift whenever status text changes
+            minWidth = dp(48)
+            maxWidth = dp(48)
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(
-                dp(34),
+                dp(48),
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginEnd = dp(2)
+                topMargin = dp(2)
             }
         }
         statusLabel = statusTxt
@@ -415,10 +517,10 @@ internal class FloatingOverlayController(
         dragHandleArea = handleCluster
         bar.addView(handleCluster)
 
-        // Compact Online / Offline Toggle Chip
+        // Compact Online / Offline Toggle Chip (48dp height touch target)
         val modeBtn = createDiagnosticTextView(
             controlId = CTRL_MODE_TOGGLE,
-            cornerRadiusPx = dp(12).toFloat(),
+            cornerRadiusPx = dp(14).toFloat(),
             fillColor = Color.parseColor("#34D399")
         ).apply {
             tag = CTRL_MODE_TOGGLE
@@ -428,13 +530,13 @@ internal class FloatingOverlayController(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            minimumWidth = dp(38)
+            minimumWidth = dp(48)
             minimumHeight = dp(48)
-            setPadding(dp(3), dp(6), dp(3), dp(6))
+            setPadding(dp(2), dp(6), dp(2), dp(6))
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(50),
                 dp(48)
-            ).apply { marginEnd = dp(2) }
+            ).apply { topMargin = dp(2) }
             isClickable = true
             isFocusable = true
             setOnClickListener { v ->
@@ -449,7 +551,7 @@ internal class FloatingOverlayController(
         // Compact Select Area button (Green=Permanent, Red=Temporary; double-press clears!)
         val areaBtn = createDiagnosticTextView(
             controlId = CTRL_SELECT_AREA,
-            cornerRadiusPx = dp(12).toFloat(),
+            cornerRadiusPx = dp(14).toFloat(),
             fillColor = Color.parseColor("#334155")
         ).apply {
             tag = CTRL_SELECT_AREA
@@ -459,13 +561,13 @@ internal class FloatingOverlayController(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            minimumWidth = dp(38)
+            minimumWidth = dp(48)
             minimumHeight = dp(48)
-            setPadding(dp(3), dp(6), dp(3), dp(6))
+            setPadding(dp(2), dp(6), dp(2), dp(6))
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(50),
                 dp(48)
-            ).apply { marginEnd = dp(1) }
+            ).apply { topMargin = dp(2) }
             isClickable = true
             isFocusable = true
             setOnClickListener { v ->
@@ -483,7 +585,7 @@ internal class FloatingOverlayController(
             resId = android.R.drawable.ic_menu_search,
             contentDesc = context.getString(R.string.scanner_scan_now),
             tintColor = Color.parseColor("#4F8BFF"),
-            widthPx = dp(32),
+            widthPx = dp(50),
             heightPx = dp(48),
             padVerticalPx = dp(12)
         ) { view ->
@@ -500,7 +602,7 @@ internal class FloatingOverlayController(
             resId = android.R.drawable.ic_media_pause,
             contentDesc = context.getString(R.string.scanner_pause),
             tintColor = Color.parseColor("#EEF2FF"),
-            widthPx = dp(30),
+            widthPx = dp(50),
             heightPx = dp(48),
             padVerticalPx = dp(12)
         ) { view ->
@@ -517,7 +619,7 @@ internal class FloatingOverlayController(
             resId = android.R.drawable.arrow_up_float,
             contentDesc = "Collapse overlay",
             tintColor = Color.parseColor("#CBD5E1"),
-            widthPx = dp(26),
+            widthPx = dp(50),
             heightPx = dp(48),
             padVerticalPx = dp(14)
         ) { view ->
@@ -534,7 +636,7 @@ internal class FloatingOverlayController(
             resId = android.R.drawable.ic_menu_view,
             contentDesc = "Open QuizPilot",
             tintColor = Color.parseColor("#8B7BFF"),
-            widthPx = dp(30),
+            widthPx = dp(50),
             heightPx = dp(48),
             padVerticalPx = dp(12)
         ) { view ->
@@ -551,7 +653,7 @@ internal class FloatingOverlayController(
             resId = android.R.drawable.ic_menu_close_clear_cancel,
             contentDesc = "Close overlay",
             tintColor = Color.parseColor("#94A3B8"),
-            widthPx = dp(30),
+            widthPx = dp(50),
             heightPx = dp(48),
             padVerticalPx = dp(12)
         ) { view ->
@@ -564,16 +666,17 @@ internal class FloatingOverlayController(
 
         container.addView(bar)
 
-        // ---- Matched-Width Scrollable Answer Popup ----
+        // ---- Non-Pushing Side-Drawer Answer Popup ----
         val pill = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            setPadding(dp(10), dp(6), dp(8), dp(6))
+            setPadding(dp(10), dp(7), dp(8), dp(7))
+            elevation = dp(6).toFloat()
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
+                sideDrawerWidth,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dp(5)
+                marginStart = dp(6)
             }
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
@@ -608,6 +711,7 @@ internal class FloatingOverlayController(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 2
+            maxWidth = maxPopupTextWidth
             visibility = View.GONE
         }
         pillBadgeText = badgeTxt
@@ -617,7 +721,7 @@ internal class FloatingOverlayController(
             setTextColor(Color.parseColor("#94A3B8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             maxLines = Int.MAX_VALUE
-            maxWidth = maxPopupWidth
+            maxWidth = maxPopupTextWidth
         }
         pillExprText = exprTxt
         textCol.addView(exprTxt)
@@ -627,7 +731,7 @@ internal class FloatingOverlayController(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.DEFAULT_BOLD
             maxLines = Int.MAX_VALUE
-            maxWidth = maxPopupWidth
+            maxWidth = maxPopupTextWidth
         }
         pillAnswerText = ansTxt
         textCol.addView(ansTxt)
@@ -758,7 +862,7 @@ internal class FloatingOverlayController(
             padVerticalPx = dp(12)
         ) { view ->
             executeControlClick(CTRL_PILL_DISMISS, view) {
-                pill.visibility = View.GONE
+                setPillVisible(visible = false, animateEntry = false)
                 onDismissPopup()
             }
         }.apply { tag = CTRL_PILL_DISMISS }
@@ -771,9 +875,116 @@ internal class FloatingOverlayController(
 
         rootContainer = container
         layoutParams = params
+        wasPillVisible = false
         applyStateNow(lastAppliedSnapshot)
         syncPopupMaxHeight()
         return container to params
+    }
+
+    private fun computeSideDrawerWidthPx(screenW: Int, density: Float): Int {
+        val reservedForBar = (78f * density).roundToInt()
+        val maxAvailable = (screenW - reservedForBar).coerceAtLeast((170f * density).roundToInt())
+        return minOf((256f * density).roundToInt(), maxAvailable)
+    }
+
+    private fun getActiveBarWidthPx(root: View): Int {
+        val active = if (isCollapsed) collapsedBubble else barContainer
+        val measured = active?.measuredWidth?.takeIf { it > 0 } ?: active?.width?.takeIf { it > 0 }
+        return measured ?: root.width.coerceAtLeast(1)
+    }
+
+    private fun getActiveBarHeightPx(root: View): Int {
+        val active = if (isCollapsed) collapsedBubble else barContainer
+        val measured = active?.measuredHeight?.takeIf { it > 0 } ?: active?.height?.takeIf { it > 0 }
+        return measured ?: root.height.coerceAtLeast(1)
+    }
+
+    private fun setPillVisible(visible: Boolean, animateEntry: Boolean) {
+        val pill = pillContainer ?: return
+        val effectiveVisible = visible && !isCollapsed
+        val transitioningOpen = effectiveVisible && (!wasPillVisible || pill.visibility != View.VISIBLE)
+        pill.visibility = if (effectiveVisible) View.VISIBLE else View.GONE
+        wasPillVisible = effectiveVisible
+        if (!effectiveVisible) {
+            pill.animate().cancel()
+            pill.translationX = 0f
+            pill.alpha = 1f
+        }
+        syncDrawerWindow(animateEntry = animateEntry && transitioningOpen)
+        publishOverlayBounds()
+    }
+
+    internal fun syncDrawerWindow(animateEntry: Boolean) {
+        val barLp = layoutParams ?: return
+        val pill = pillContainer ?: return
+        val dHost = drawerContainer
+        val dLp = drawerLayoutParams
+        val density = context.resources.displayMetrics.density
+        val (screenW, screenH) = getScreenBounds()
+        val barW = barContainer?.width?.takeIf { it > 0 }
+            ?: barContainer?.measuredWidth?.takeIf { it > 0 }
+            ?: (58f * density).roundToInt()
+        val drawerW = computeSideDrawerWidthPx(screenW, density)
+        val gap = (6f * density).roundToInt()
+
+        val rightSpace = screenW - (barLp.x + barW + gap)
+        val leftSpace = barLp.x - gap
+        val openOnRight = rightSpace >= drawerW || rightSpace >= leftSpace
+        lastDrawerOpenedRight = openOnRight
+
+        val shouldShow = !isCollapsed && pill.visibility == View.VISIBLE
+        if (dHost != null && dLp != null) {
+            if (!shouldShow) {
+                if (dHost.visibility != View.GONE) {
+                    dHost.visibility = View.GONE
+                    if (isWindowAttached) {
+                        runCatching { windowManager.updateViewLayout(dHost, dLp) }
+                    }
+                }
+                return
+            }
+
+            val wasHidden = dHost.visibility != View.VISIBLE
+            if (wasHidden) {
+                dHost.visibility = View.VISIBLE
+            }
+            val lpPill = pill.layoutParams
+            if (lpPill != null && lpPill.width != drawerW) {
+                lpPill.width = drawerW
+                pill.layoutParams = lpPill
+            }
+            val drawerH = dHost.height.takeIf { it > 0 }
+                ?: dHost.measuredHeight.takeIf { it > 0 }
+                ?: pill.measuredHeight.takeIf { it > 0 }
+                ?: (190f * density).roundToInt()
+
+            val targetX = if (openOnRight) {
+                (barLp.x + barW + gap).coerceIn(0, (screenW - drawerW).coerceAtLeast(0))
+            } else {
+                (barLp.x - drawerW - gap).coerceIn(0, (screenW - drawerW).coerceAtLeast(0))
+            }
+            val targetY = barLp.y.coerceIn(0, (screenH - drawerH).coerceAtLeast(0))
+            val posChanged = dLp.x != targetX || dLp.y != targetY
+            dLp.x = targetX
+            dLp.y = targetY
+            // Strictly NEVER touch `layoutParams` (barLp) or `rootContainer`: drawer never pushes the bar!
+            if (isWindowAttached && (wasHidden || posChanged)) {
+                runCatching { windowManager.updateViewLayout(dHost, dLp) }
+            }
+        }
+
+        if (shouldShow && animateEntry) {
+            val startShift = (if (openOnRight) -18f else 18f) * density
+            pill.animate().cancel()
+            pill.translationX = startShift
+            pill.alpha = 0.85f
+            pill.animate()
+                .translationX(0f)
+                .alpha(1f)
+                .setDuration(180L)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
+        }
     }
 
     private fun makePopupActionChip(
@@ -838,13 +1049,15 @@ internal class FloatingOverlayController(
         barContainer?.visibility = if (collapsed) View.GONE else View.VISIBLE
         collapsedBubble?.visibility = if (collapsed) View.VISIBLE else View.GONE
         if (collapsed) {
-            pillContainer?.visibility = View.GONE
+            setPillVisible(visible = false, animateEntry = false)
         } else if (!lastAppliedSnapshot.isPopupDismissed &&
             (lastAppliedSnapshot.status == ScannerStatus.RESULT_FOUND ||
                 lastAppliedSnapshot.status == ScannerStatus.PAUSED) &&
             lastAppliedSnapshot.latestResult != null
         ) {
-            pillContainer?.visibility = View.VISIBLE
+            setPillVisible(visible = true, animateEntry = true)
+        } else {
+            syncDrawerWindow(animateEntry = false)
         }
         clampPositionToScreen()
         publishOverlayBounds()
@@ -854,8 +1067,8 @@ internal class FloatingOverlayController(
         val root = rootContainer ?: return
         val lp = layoutParams ?: return
         val (maxW, maxH) = getScreenBounds()
-        val viewW = root.width.coerceAtLeast(1)
-        val viewH = root.height.coerceAtLeast(1)
+        val viewW = getActiveBarWidthPx(root)
+        val viewH = getActiveBarHeightPx(root)
         val nx = lp.x.coerceIn(0, (maxW - viewW).coerceAtLeast(0))
         val ny = lp.y.coerceIn(0, (maxH - viewH).coerceAtLeast(0))
         if (nx != lp.x || ny != lp.y) {
@@ -866,6 +1079,7 @@ internal class FloatingOverlayController(
             }
             OverlayPositionStore.savePosition(nx, ny)
         }
+        syncDrawerWindow(animateEntry = false)
         publishOverlayBounds()
     }
 
@@ -966,8 +1180,14 @@ internal class FloatingOverlayController(
     ) {
         if (!CoordinateDiagnosticsState.enabled.value) return
         val hitbox = if (view != null) {
+            val dHost = drawerContainer
+            val dLp = drawerLayoutParams
             val root = rootContainer
-            if (root != null) computeViewScreenRect(view, root, layoutParams) else null
+            if (dHost != null && dLp != null && isDescendantOf(view, dHost)) {
+                computeViewScreenRect(view, dHost, dLp)
+            } else if (root != null) {
+                computeViewScreenRect(view, root, layoutParams)
+            } else null
         } else {
             lastHitboxByControl[controlId]
         }
@@ -1133,13 +1353,14 @@ internal class FloatingOverlayController(
                         }
                         if (isDragging) {
                             val (maxW, maxH) = getScreenBounds()
-                            val viewW = width.coerceAtLeast(1)
-                            val viewH = height.coerceAtLeast(1)
+                            val viewW = getActiveBarWidthPx(this)
+                            val viewH = getActiveBarHeightPx(this)
                             params.x = (initialX + dx).coerceIn(0, (maxW - viewW).coerceAtLeast(0))
                             params.y = (initialY + dy).coerceIn(0, (maxH - viewH).coerceAtLeast(0))
                             if (isWindowAttached && layoutParams is WindowManager.LayoutParams) {
                                 runCatching { windowManager.updateViewLayout(this, params) }
                             }
+                            syncDrawerWindow(animateEntry = false)
                             publishOverlayBounds()
                             return true
                         }
@@ -1149,6 +1370,7 @@ internal class FloatingOverlayController(
                     val wasDragging = isDragging
                     if (wasDragging) {
                         OverlayPositionStore.savePosition(params.x, params.y)
+                        syncDrawerWindow(animateEntry = false)
                         publishOverlayBounds()
                     }
                     OverlayTouchDiagnostics.record(
@@ -1230,6 +1452,15 @@ internal class FloatingOverlayController(
         }
     }
 
+    private fun isDescendantOf(target: View, ancestor: ViewGroup): Boolean {
+        var cur: Any? = target
+        while (cur is View) {
+            if (cur === ancestor) return true
+            cur = cur.parent
+        }
+        return false
+    }
+
     private fun getScreenBounds(): Pair<Int, Int> {
         return DisplayBoundsProvider.getScreenBounds(context)
     }
@@ -1294,7 +1525,15 @@ internal class FloatingOverlayController(
             }
             pillContainer?.let { pill ->
                 if (pill.visibility == View.VISIBLE) {
-                    computeViewScreenRect(pill, root, lp)?.let { rects.add(it) }
+                    val drawerHost = drawerContainer
+                    val drawerLp = drawerLayoutParams
+                    val pillRoot: View = if (drawerHost != null && drawerLp != null && isDescendantOf(pill, drawerHost)) {
+                        drawerHost
+                    } else {
+                        root
+                    }
+                    val pillParams = if (pillRoot === drawerHost) drawerLp else lp
+                    computeViewScreenRect(pill, pillRoot, pillParams)?.let { rects.add(it) }
                 }
             }
         }
@@ -1455,7 +1694,7 @@ internal class FloatingOverlayController(
         val result = snapshot.latestResult
         when {
             snapshot.isPopupDismissed -> {
-                pillContainer?.visibility = View.GONE
+                setPillVisible(visible = false, animateEntry = false)
             }
             (snapshot.status == ScannerStatus.RESULT_FOUND || snapshot.status == ScannerStatus.PAUSED) &&
                 result != null -> showAnswerPill(result, snapshot)
@@ -1480,7 +1719,7 @@ internal class FloatingOverlayController(
                 pillCopyButton?.visibility = View.GONE
                 pillCopyExpButton?.visibility = View.GONE
                 pillRetryButton?.visibility = View.VISIBLE
-                pillContainer?.visibility = View.VISIBLE
+                setPillVisible(visible = true, animateEntry = true)
                 syncPopupMaxHeight()
             }
             snapshot.status == ScannerStatus.RECOGNITION_FAILED && snapshot.lastFailure != null -> {
@@ -1497,7 +1736,7 @@ internal class FloatingOverlayController(
                 pillCopyButton?.visibility = View.GONE
                 pillCopyExpButton?.visibility = View.GONE
                 pillRetryButton?.visibility = View.VISIBLE
-                pillContainer?.visibility = View.VISIBLE
+                setPillVisible(visible = true, animateEntry = true)
                 syncPopupMaxHeight()
             }
             result == null ||
@@ -1506,7 +1745,7 @@ internal class FloatingOverlayController(
                 currentAnswerForCopy = null
                 currentExplanationForCopy = null
                 currentQuestionForEdit = null
-                pillContainer?.visibility = View.GONE
+                setPillVisible(visible = false, animateEntry = false)
             }
         }
     }
@@ -1524,7 +1763,7 @@ internal class FloatingOverlayController(
 
     private fun showAnswerPill(result: MathSolveResult.Success, snapshot: ScannerUiSnapshot) {
         if (snapshot.isPopupDismissed) {
-            pillContainer?.visibility = View.GONE
+            setPillVisible(visible = false, animateEntry = false)
             return
         }
         currentAnswerForCopy = result.answer
@@ -1587,7 +1826,7 @@ internal class FloatingOverlayController(
         pillRetryButton?.visibility = if (snapshot.needsQuestionConfirmation ||
             snapshot.autoSelectStatus == AutoSelectStatus.FAILED
         ) View.VISIBLE else View.GONE
-        pillContainer?.visibility = View.VISIBLE
+        setPillVisible(visible = true, animateEntry = true)
         syncPopupMaxHeight()
     }
 
@@ -1631,9 +1870,16 @@ internal class FloatingOverlayController(
     }
 
     fun hide() {
-        val view = rootContainer ?: return
-        runCatching { windowManager.removeView(view) }
+        val view = rootContainer
+        if (view != null) {
+            runCatching { windowManager.removeView(view) }
+        }
+        val drawerHost = drawerContainer
+        if (drawerHost != null) {
+            runCatching { windowManager.removeView(drawerHost) }
+        }
         isWindowAttached = false
+        wasPillVisible = false
         isTouchInteractionActive = false
         touchSequenceId = 0L
         lastTouchDownEventTimeMs = -1L
@@ -1642,6 +1888,8 @@ internal class FloatingOverlayController(
         pendingSnapshot = null
         rootContainer = null
         layoutParams = null
+        drawerContainer = null
+        drawerLayoutParams = null
         CoordinateDiagnosticsState.updateOverlayBounds(OverlayBoundsSnapshot(isVisible = false))
         dragHandleArea = null
         barContainer = null

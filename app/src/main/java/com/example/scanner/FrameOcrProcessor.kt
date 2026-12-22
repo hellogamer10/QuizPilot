@@ -34,15 +34,18 @@ internal data class OcrExtractionOutput(
     val wasCroppedToSelection: Boolean = false,
     val selectionCropRect: Rect? = null,
     val originalRecognizedLines: List<String> = emptyList(),
-    val hasAmbiguousOperator: Boolean = false
+    val hasAmbiguousOperator: Boolean = false,
+    val usedDedicatedAnswersPass: Boolean = false,
+    val pass2AnswerTokensCount: Int = 0
 )
 
 /**
- * Memory-conscious OCR helper optimized for 2 GB RAM devices:
- * - Strictly crops to active [SelectionZone] BEFORE running ML Kit so outside text is never read.
+ * Memory-conscious two-pass OCR helper optimized for 2 GB RAM devices:
+ * - Pass 1: Strictly crops to active [SelectionZone] BEFORE running ML Kit and recognizes the question stem.
+ * - Pass 2: Crops the answers region (`A`, `B`, `C`, `D` / `1..4` options below or beside the stem)
+ *   and runs a dedicated high-contrast upscaled OCR pass to maximize answer-option detection accuracy.
  * - Uses a 16x24 luma fingerprint on the raw Image buffer (plus active selection identity) so static
  *   screens skip ML Kit while digit or zone changes always trigger fresh recognition.
- * - Upscales small regions and performs a single enhanced contrast/brightness retry on low confidence.
  * - Filters out QuizPilot's own floating overlay bounds and validates math plausibility.
  * - Recycles all intermediate Bitmaps immediately after OCR.
  */
@@ -141,30 +144,29 @@ internal class FrameOcrProcessor {
                 pass1Prep.recycleIfOwned()
             }
 
-            // Perform at most ONE contrast-enhanced retry pass when confidence is low, math looks suspicious,
-            // or an operator like '÷' vs '+' appears visually ambiguous.
+            // Pass 1 retry only when confidence is low, math looks suspicious, or '÷' vs '+' looks ambiguous.
             val shouldRetry = pass1Output.isLowConfidence ||
                 pass1Output.needsUserConfirmation ||
                 pass1Output.hasAmbiguousOperator ||
                 (cropResult.wasCropped && pass1Output.lines.isEmpty())
-            if (!shouldRetry) {
+            val pass1Best = if (!shouldRetry) {
                 pass1Output
             } else {
-                val pass2Prep = OcrImagePreprocessor.prepareEnhancedRetryPass(cropResult)
-                val pass2Output = try {
-                    val vision2 = recognizeAwait(rec, InputImage.fromBitmap(pass2Prep.bitmap, 0))
+                val retryPrep = OcrImagePreprocessor.prepareEnhancedRetryPass(cropResult)
+                val retryOutput = try {
+                    val visionRetry = recognizeAwait(rec, InputImage.fromBitmap(retryPrep.bitmap, 0))
                     extractStructuredOcr(
-                        visionText = vision2,
+                        visionText = visionRetry,
                         bitmapWidth = bmpW,
                         bitmapHeight = bmpH,
                         overlayRectsInBitmap = excludedRects,
-                        pass = pass2Prep,
+                        pass = retryPrep,
                         wasCroppedToSelection = cropResult.wasCropped,
                         selectionCropRect = if (cropResult.wasCropped) cropResult.cropRectInSource else null,
                         usedSecondPass = true
                     )
                 } finally {
-                    pass2Prep.recycleIfOwned()
+                    retryPrep.recycleIfOwned()
                 }
 
                 val report1 = MathOcrValidator.evaluate(
@@ -172,18 +174,74 @@ internal class FrameOcrProcessor {
                     emptyList(),
                     pass1Output.lineConfidences
                 )
-                val report2 = MathOcrValidator.evaluate(
-                    pass2Output.lines.map { it.first },
+                val reportRetry = MathOcrValidator.evaluate(
+                    retryOutput.lines.map { it.first },
                     emptyList(),
-                    pass2Output.lineConfidences
+                    retryOutput.lineConfidences
                 )
-                if (MathOcrValidator.scoreOcrPass(pass2Output.lines.map { it.first }, report2) >
+                if (MathOcrValidator.scoreOcrPass(retryOutput.lines.map { it.first }, reportRetry) >
                     MathOcrValidator.scoreOcrPass(pass1Output.lines.map { it.first }, report1)
                 ) {
-                    pass2Output
+                    retryOutput
                 } else {
-                    pass1Output.copy(usedSecondPass = true)
+                    pass1Output
                 }
+            }
+
+            // Pass 2 (Dedicated Answers OCR): After Pass 1 identifies the question stem, crop the answer
+            // options region (A, B, C, D / 1..4) and run a dedicated second OCR pass on it.
+            val questionDetection = if (pass1Best.lines.isNotEmpty()) {
+                MainQuestionDetector.detectMainQuestion(
+                    lines = pass1Best.lines,
+                    frameWidth = bmpW,
+                    frameHeight = bmpH,
+                    lineConfidences = pass1Best.lineConfidences,
+                    respectSelectionBounds = cropResult.wasCropped
+                )
+            } else {
+                MainQuestionSelection.None
+            }
+            val primaryQuestionBox = when (questionDetection) {
+                is MainQuestionSelection.Single -> questionDetection.primary.boundingBox
+                is MainQuestionSelection.Ambiguous -> questionDetection.candidates.firstOrNull()?.boundingBox
+                MainQuestionSelection.None -> null
+            }
+
+            if (pass1Best.lines.isEmpty()) {
+                pass1Best
+            } else {
+                val answersCrop = OcrImagePreprocessor.cropAnswersRegion(
+                    source = maskedBitmap,
+                    zone = activeZone,
+                    questionBoxInSource = primaryQuestionBox
+                )
+                val answersPrep = try {
+                    OcrImagePreprocessor.prepareAnswersPass(answersCrop)
+                } catch (e: Throwable) {
+                    answersCrop.recycleIfOwned()
+                    throw e
+                }
+                val pass2Answers = try {
+                    val visionAnswers = recognizeAwait(rec, InputImage.fromBitmap(answersPrep.bitmap, 0))
+                    extractStructuredOcr(
+                        visionText = visionAnswers,
+                        bitmapWidth = bmpW,
+                        bitmapHeight = bmpH,
+                        overlayRectsInBitmap = excludedRects,
+                        pass = answersPrep,
+                        wasCroppedToSelection = cropResult.wasCropped,
+                        selectionCropRect = if (cropResult.wasCropped) cropResult.cropRectInSource else null,
+                        usedSecondPass = true
+                    )
+                } finally {
+                    answersPrep.recycleIfOwned()
+                    answersCrop.recycleIfOwned()
+                }
+                mergeQuestionAndAnswersPasses(
+                    pass1Question = pass1Best,
+                    pass2Answers = pass2Answers,
+                    primaryQuestionBox = primaryQuestionBox
+                )
             }
         } finally {
             cropResult.recycleIfOwned()
@@ -744,6 +802,109 @@ internal class FrameOcrProcessor {
                 }
             }
             return results
+        }
+
+        /**
+         * Merges Pass-1 (question recognition) with Pass-2 (dedicated answer-options recognition on A/B/C/D):
+         * - Preserves Pass-1 question stem lines and math-operator validation verbatim.
+         * - Excludes Pass-2 lines/tokens that overlap [primaryQuestionBox] so the stem cannot contaminate options.
+         * - Appends/merges sharper Pass-2 option lines & [OcrBoxedText] tokens (replacing redundant blurry duplicates)
+         *   so both MCQ label formatting (`B) 40`) and click coordinate matching use the clearest answer detections.
+         */
+        internal fun mergeQuestionAndAnswersPasses(
+            pass1Question: OcrExtractionOutput,
+            pass2Answers: OcrExtractionOutput,
+            primaryQuestionBox: Rect?
+        ): OcrExtractionOutput {
+            fun overlapsQuestionStem(box: Rect?): Boolean {
+                if (primaryQuestionBox == null || box == null) return false
+                val pad = max(2, primaryQuestionBox.height() / 16)
+                val expanded = Rect(
+                    primaryQuestionBox.left - pad,
+                    primaryQuestionBox.top - pad,
+                    primaryQuestionBox.right + pad,
+                    primaryQuestionBox.bottom + pad
+                )
+                if (expanded.contains(box.centerX(), box.centerY())) return true
+                val il = max(expanded.left, box.left)
+                val it = max(expanded.top, box.top)
+                val ir = min(expanded.right, box.right)
+                val ib = min(expanded.bottom, box.bottom)
+                if (il >= ir || it >= ib) return false
+                val interArea = (ir - il).toLong() * (ib - it).toLong()
+                val boxArea = (box.width().toLong() * box.height().toLong()).coerceAtLeast(1L)
+                return interArea.toFloat() / boxArea.toFloat() > 0.25f
+            }
+
+            fun isNearSameRect(a: Rect?, b: Rect?): Boolean {
+                if (a == null || b == null) return false
+                val il = max(a.left, b.left)
+                val it = max(a.top, b.top)
+                val ir = min(a.right, b.right)
+                val ib = min(a.bottom, b.bottom)
+                if (il >= ir || it >= ib) return false
+                val interArea = (ir - il).toLong() * (ib - it).toLong()
+                val minArea = min(
+                    (a.width().toLong() * a.height().toLong()).coerceAtLeast(1L),
+                    (b.width().toLong() * b.height().toLong()).coerceAtLeast(1L)
+                )
+                return interArea.toFloat() / minArea.toFloat() > 0.65f
+            }
+
+            val filteredPass2Tokens = pass2Answers.answerTokens.filterNot { tok ->
+                overlapsQuestionStem(tok.boundingBox)
+            }
+            val filteredPass2Lines = pass2Answers.lines.filter { (txt, box) ->
+                !overlapsQuestionStem(box) &&
+                    (AnswerOptionFinder.extractOptionLabel(txt) != null ||
+                        !pass1Question.lines.any { (pTxt, pBox) ->
+                            pTxt.equals(txt, ignoreCase = true) || isNearSameRect(pBox, box)
+                        })
+            }
+
+            val mergedLines = ArrayList<Pair<String, Rect?>>(pass1Question.lines.size + filteredPass2Lines.size)
+            for (p1 in pass1Question.lines) {
+                val p1IsStem = overlapsQuestionStem(p1.second)
+                val betterPass2Option = if (!p1IsStem) {
+                    filteredPass2Lines.firstOrNull { (p2Txt, p2Box) ->
+                        isNearSameRect(p1.second, p2Box) &&
+                            (AnswerOptionFinder.extractOptionLabel(p2Txt) != null || p2Txt.length >= p1.first.length)
+                    }
+                } else null
+                mergedLines.add(betterPass2Option ?: p1)
+            }
+            for (p2 in filteredPass2Lines) {
+                if (mergedLines.none { it.first.equals(p2.first, ignoreCase = true) && isNearSameRect(it.second, p2.second) }) {
+                    mergedLines.add(p2)
+                }
+            }
+
+            // Place crisp Pass-2 answer tokens first alongside any non-duplicate Pass-1 tokens
+            val mergedTokens = ArrayList<OcrBoxedText>(filteredPass2Tokens.size + pass1Question.answerTokens.size)
+            mergedTokens.addAll(filteredPass2Tokens)
+            for (p1Tok in pass1Question.answerTokens) {
+                val dupInPass2 = filteredPass2Tokens.any { p2Tok ->
+                    p2Tok.text.equals(p1Tok.text, ignoreCase = true) &&
+                        isNearSameRect(p2Tok.boundingBox, p1Tok.boundingBox)
+                }
+                if (!dupInPass2) {
+                    mergedTokens.add(p1Tok)
+                }
+            }
+
+            val mergedConf = HashMap<String, Float>(pass1Question.lineConfidences)
+            for ((k, v) in pass2Answers.lineConfidences) {
+                mergedConf[k] = max(mergedConf[k] ?: 0f, v)
+            }
+
+            return pass1Question.copy(
+                lines = mergedLines.distinctBy { "${it.first}@${it.second?.toShortString()}" },
+                lineConfidences = mergedConf,
+                answerTokens = mergedTokens,
+                usedSecondPass = true,
+                usedDedicatedAnswersPass = true,
+                pass2AnswerTokensCount = filteredPass2Tokens.size
+            )
         }
     }
 }

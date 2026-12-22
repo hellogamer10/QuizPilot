@@ -2,12 +2,18 @@ package com.example
 
 import android.content.ComponentName
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Rect
 import android.os.Looper
 import android.provider.Settings
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.LinearLayout
+import androidx.activity.ComponentActivity
 import androidx.test.core.app.ApplicationProvider
 import com.example.knowledge.QuizSolverCoordinator
 import com.example.knowledge.SubjectClassifier
@@ -17,10 +23,13 @@ import com.example.scanner.AccessibilityServiceState
 import com.example.scanner.AnswerOptionFinder
 import com.example.scanner.AutoSelectStatus
 import com.example.scanner.FloatingOverlayController
+import com.example.scanner.FrameOcrProcessor
 import com.example.scanner.MainQuestionDetector
 import com.example.scanner.MainQuestionSelection
 import com.example.scanner.MathPilotAccessibilityService
 import com.example.scanner.OcrBoxedText
+import com.example.scanner.OcrExtractionOutput
+import com.example.scanner.OcrImagePreprocessor
 import com.example.scanner.ScannerSessionRepository
 import com.example.scanner.ScannerStatus
 import com.example.scanner.ScreenCaptureService
@@ -290,6 +299,187 @@ class RemainingFixesAndRecordingTest {
             }
         } finally {
             serviceController.destroy()
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+    }
+
+    @Test
+    fun `two-pass ocr crops answer region below stem and merges pass2 options to select 10 x 4 equals 40`() = runBlocking {
+        // 1. Verify OcrImagePreprocessor.cropAnswersRegion crops below the Pass 1 question box
+        val bmp = Bitmap.createBitmap(720, 1280, Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(Color.WHITE)
+        val stemBox = Rect(120, 220, 560, 310)
+        val answersCrop = OcrImagePreprocessor.cropAnswersRegion(bmp, zone = null, questionBoxInSource = stemBox)
+        try {
+            assertTrue(answersCrop.wasCropped)
+            assertTrue("Expected answers crop to start near stem bottom, was ${answersCrop.cropRectInSource.top}", answersCrop.cropRectInSource.top >= 285)
+            assertEquals(1280, answersCrop.cropRectInSource.bottom)
+        } finally {
+            answersCrop.recycleIfOwned()
+            bmp.recycle()
+        }
+
+        // 2. Simulate Pass 1 finding ONLY stem "10 × 4" and Pass 2 finding options A..D with B = 40
+        val pass1 = OcrExtractionOutput(
+            lines = listOf("10 × 4" to stemBox),
+            lineConfidences = mapOf("10 × 4" to 0.96f),
+            answerTokens = listOf(OcrBoxedText("10 × 4", stemBox, isStandaloneElement = false, parentLineText = "10 × 4")),
+            bitmapWidth = 720,
+            bitmapHeight = 1280,
+            skippedDuplicate = false
+        )
+        val optARect = Rect(90, 520, 300, 600)
+        val optBRect = Rect(90, 640, 300, 720)
+        val optCRect = Rect(90, 760, 300, 840)
+        val optDRect = Rect(90, 880, 300, 960)
+        val pass2 = OcrExtractionOutput(
+            lines = listOf(
+                "10 × 4" to stemBox, // stem noise must be stripped out when merging Pass 2 answers
+                "A) 36" to optARect,
+                "B) 40" to optBRect,
+                "C) 44" to optCRect,
+                "D) 48" to optDRect
+            ),
+            lineConfidences = mapOf("A) 36" to 0.92f, "B) 40" to 0.95f, "C) 44" to 0.91f, "D) 48" to 0.90f),
+            answerTokens = listOf(
+                OcrBoxedText("10 × 4", stemBox, isStandaloneElement = false, parentLineText = "10 × 4"),
+                OcrBoxedText("A) 36", optARect, isStandaloneElement = false, parentLineText = "A) 36"),
+                OcrBoxedText("B) 40", optBRect, isStandaloneElement = false, parentLineText = "B) 40"),
+                OcrBoxedText("40", Rect(170, 640, 300, 720), isStandaloneElement = true, parentLineText = "B) 40"),
+                OcrBoxedText("C) 44", optCRect, isStandaloneElement = false, parentLineText = "C) 44"),
+                OcrBoxedText("D) 48", optDRect, isStandaloneElement = false, parentLineText = "D) 48")
+            ),
+            bitmapWidth = 720,
+            bitmapHeight = 1280,
+            skippedDuplicate = false,
+            usedSecondPass = true
+        )
+
+        val merged = FrameOcrProcessor.mergeQuestionAndAnswersPasses(pass1, pass2, stemBox)
+        assertTrue(merged.usedSecondPass)
+        assertTrue(merged.usedDedicatedAnswersPass)
+        assertTrue(merged.pass2AnswerTokensCount >= 4)
+
+        val outcome = QuizSolverCoordinator.solveFromOcrLines(
+            lines = merged.lines,
+            frameWidth = 720,
+            frameHeight = 1280,
+            lineConfidences = merged.lineConfidences,
+            offlineOnlyMode = true
+        )
+        assertTrue(outcome is QuizSolverCoordinator.OcrSolveOutcome.Solved)
+        val solved = (outcome as QuizSolverCoordinator.OcrSolveOutcome.Solved).primary
+        assertEquals("40", solved.answer.substringAfter(") ").trim())
+
+        val match = AnswerOptionFinder.findBestAnswerOption(
+            solution = solved,
+            questionBox = stemBox,
+            tokens = merged.answerTokens,
+            bitmapWidth = 720,
+            bitmapHeight = 1280,
+            screenWidth = 720,
+            screenHeight = 1280
+        )
+        assertNotNull(match)
+        assertTrue(match!!.matchedText.contains("40"))
+        assertTrue(match.screenY in 640f..720f)
+    }
+
+    @Test
+    fun `vertical overlay opens side drawer on right or left without pushing vertical control bar`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val activityController = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val hostParent = activityController.get().findViewById<ViewGroup>(android.R.id.content)
+            val controller = FloatingOverlayController(
+                context = context,
+                onScanNow = {},
+                onTogglePause = {},
+                onCloseOverlay = {}
+            )
+            val (root, lp) = controller.buildOverlayViewTree()
+            val bar = controller.barContainer!!
+            val pill = controller.pillContainer!!
+
+            // Main overlay control bar must be VERTICAL inside a HORIZONTAL side-drawer container
+            assertEquals(LinearLayout.VERTICAL, bar.orientation)
+            assertEquals(LinearLayout.HORIZONTAL, root.orientation)
+
+            hostParent.addView(
+                root,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+            fun layoutRoot(x: Int = 24, y: Int = 120) {
+                lp.x = x
+                lp.y = y
+                root.measure(
+                    View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.AT_MOST),
+                    View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.AT_MOST)
+                )
+                root.layout(x, y, x + root.measuredWidth, y + root.measuredHeight)
+                shadowOf(Looper.getMainLooper()).idle()
+            }
+
+            layoutRoot(24, 120)
+            val barLeftBefore = bar.left
+            val barTopBefore = bar.top
+            val barRightBefore = bar.right
+            val barBottomBefore = bar.bottom
+            val lpXBefore = lp.x
+            val lpYBefore = lp.y
+
+            // Open long answer drawer -> sits to the SIDE of vertical bar without pushing bar coordinates at all!
+            val repo = ScannerSessionRepository()
+            val sol = (MathEngine.solve("10 * 4") as MathSolveResult.Success).copy(
+                explanation = "Multiply 10 by 4 = 40. Long explanation text must wrap inside the side drawer cleanly without moving the overlay bar."
+            )
+            repo.publishSolution(sol, listOf("10 × 4"))
+            controller.updateState(repo.snapshot.value)
+            layoutRoot(24, 120)
+
+            assertEquals(View.VISIBLE, pill.visibility)
+            assertTrue("Drawer must open beside bar (pill.left=${pill.left} >= bar.right=${bar.right})", pill.left >= bar.right)
+            assertEquals(barLeftBefore, bar.left)
+            assertEquals(barTopBefore, bar.top)
+            assertEquals(barRightBefore, bar.right)
+            assertEquals(barBottomBefore, bar.bottom)
+            assertEquals(lpXBefore, lp.x)
+            assertEquals(lpYBefore, lp.y)
+
+            // Now test real WindowManager 2-window side-drawer mode (including automatic Left flip near right screen edge)
+            hostParent.removeView(root)
+            controller.hide()
+            val wasCanDraw = Settings.canDrawOverlays(context)
+            org.robolectric.shadows.ShadowSettings.setCanDrawOverlays(true)
+            assertTrue(controller.show())
+            assertNotNull(controller.drawerContainer)
+            assertNotNull(controller.drawerLayoutParams)
+
+            // Position vertical bar on the LEFT side -> drawer opens on RIGHT side, bar position stays frozen
+            controller.setWindowPosition(20, 140, persist = false)
+            controller.updateState(repo.snapshot.value)
+            val barPosRightSide = controller.getCurrentWindowPosition()!!
+            assertTrue(controller.lastDrawerOpenedRight)
+            assertTrue(controller.drawerLayoutParams!!.x > barPosRightSide.first)
+
+            // Position vertical bar near the RIGHT edge -> drawer flips to LEFT side, bar position NEVER pushed!
+            val screenW = com.example.scanner.DisplayBoundsProvider.getScreenBounds(context).first
+            controller.setWindowPosition(screenW - 70, 140, persist = false)
+            val barPosRightEdge = controller.getCurrentWindowPosition()!!
+            controller.updateState(repo.snapshot.value.copy(isPopupDismissed = true))
+            assertEquals(barPosRightEdge, controller.getCurrentWindowPosition())
+            controller.updateState(repo.snapshot.value.copy(isPopupDismissed = false))
+            assertFalse(controller.lastDrawerOpenedRight)
+            assertTrue(controller.drawerLayoutParams!!.x < barPosRightEdge.first)
+            assertEquals(barPosRightEdge, controller.getCurrentWindowPosition())
+
+            controller.hide()
+            org.robolectric.shadows.ShadowSettings.setCanDrawOverlays(wasCanDraw)
+        } finally {
+            activityController.pause().stop().destroy()
             shadowOf(Looper.getMainLooper()).idle()
         }
     }
